@@ -298,7 +298,9 @@ if ("transphylo" %in% want_tools) {
       date_last <- if (length(m_dl) > 0) as.numeric(sub('"date_last_sample"\\s*:\\s*', "", m_dl)) else 2021.75
 
       # ptree branch lengths and dateLastSample are in DECIMAL YEARS, so Gamma
-      # generation/sojourn scale parameters (days) MUST be divided by 365.25!
+      # generation/sojourn scale parameters and acute SARS-CoV-2 within-host
+      # coalescent timescale (neg ~ 3 days, vs TransPhylo's 100-day TB default)
+      # MUST be expressed in years (/ 365.25)!
       ptree <- TransPhylo::ptreeFromPhylo(tr, dateLastSample = date_last)
       tp_res <- TransPhylo::inferTTree(
         ptree,
@@ -308,6 +310,7 @@ if ("transphylo" %in% want_tools) {
         w.scale = (1.0 / lambda_g) / 365.25,
         ws.shape = a_s,
         ws.scale = (1.0 / lambda_s) / 365.25,
+        startNeg = 3.0 / 365.25,
         startPi = init_pi,
         updatePi = TRUE,
         dateT = date_last + (7.0 / 365.25),
@@ -334,11 +337,13 @@ if ("transphylo" %in% want_tools) {
       for (idx_k in seq_along(keep)) {
         rec_k <- tp_res[[keep[idx_k]]]
         pi_vec[idx_k] <- rec_k$pi
-        r_vec[idx_k]  <- rec_k$off.r
+        r_vec[idx_k]  <- rec_k$off.r * rec_k$off.p / max(1e-9, 1.0 - rec_k$off.p)
         p_log[idx_k]  <- rec_k$pTTree + rec_k$pPTree
 
+        # In TransPhylo::extractTTree()$ttree:
+        #   col 1 = infection date (decimal yr), col 2 = sampling date, col 3 = infector idx (0 = root)
         tt <- TransPhylo::extractTTree(rec_k$ctree)$ttree
-        parents <- tt[, 1]
+        parents <- as.integer(round(tt[, 3]))
         n_hosts <- nrow(tt)
 
         for (j in seq_len(n_s)) {
@@ -373,10 +378,11 @@ if ("transphylo" %in% want_tools) {
       med_ctree <- TransPhylo::medTTree(tp_res, burnin = 0.5)
       tt_med <- TransPhylo::extractTTree(med_ctree)
       n_m <- nrow(tt_med$ttree)
+      inf_col <- as.integer(round(tt_med$ttree[, 3]))
       nodes_tp <- data.frame(
         idx = seq_len(n_m),
-        infector_idx = ifelse(tt_med$ttree[, 1] == 0, NA_integer_, as.integer(tt_med$ttree[, 1])),
-        infection_num_date = round(tt_med$ttree[, 2], 8),
+        infector_idx = ifelse(is.na(inf_col) | inf_col <= 0L, NA_integer_, inf_col),
+        infection_num_date = round(tt_med$ttree[, 1], 8),
         observed = seq_len(n_m) <= n_s,
         sample = c(tt_med$nam, rep("", max(0L, n_m - n_s)))[seq_len(n_m)],
         stringsAsFactors = FALSE
