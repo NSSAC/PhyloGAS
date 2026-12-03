@@ -44,6 +44,18 @@ def abm_tick_zero(data: dict, base: Path | None = None, expand=None):
     abm = data.get("abm") or {}
     raw = abm.get("tick_zero")
     if raw in _AUTO:
+        # A platform that dates its own output answers from the data, so there
+        # is no second copy of the calendar to drift. ESCAPE's tree carries
+        # date_infected beside tick_infected; EpiHiper has no such column and
+        # falls through to its config.json below.
+        from . import abm as _abm
+        try:
+            if _abm.platform(data) != "epihiper":
+                derived = _abm.tick_zero(data, expand, base)
+                if derived is not None:
+                    return derived
+        except _abm.AbmError as exc:
+            raise ConfigError(str(exc)) from exc
         cfg_path = abm.get("config")
         if cfg_path in _AUTO:
             return None
@@ -102,6 +114,20 @@ def resolve_derived(data: dict, base: Path | None = None, expand=None) -> None:
     resolve_location(data)
     gp = data.get("genetic_painter")
     if isinstance(gp, dict) and gp.get("start_tick") in _AUTO:
+        # Platforms without an importation schedule answer from their output:
+        # the first tick that carries an infection. EpiHiper has a schedule and
+        # uses it, because its log starts long before the painted variant's
+        # first importation.
+        from . import abm as _abm
+        try:
+            if _abm.platform(data) != "epihiper":
+                derived = _abm.first_tick(data, expand, base)
+                if derived is not None:
+                    gp["start_tick"] = int(derived)
+                    resolve_calendar(data, base, expand)
+                    return
+        except _abm.AbmError as exc:
+            raise ConfigError(str(exc)) from exc
         sched = (data.get("abm") or {}).get("seed_schedule")
         if sched in _AUTO:
             raise ConfigError(

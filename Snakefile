@@ -113,6 +113,41 @@ if _resolve_derived is not None:
 
 PROJECT       = cfg("project_name", "phylogas")
 
+# --------------------------------------------------------------------------
+# The ABM's transmission log
+#
+# The painter and TwinSampler both read one EpiHiper-format log, whatever
+# produced it. For EpiHiper that log is the simulation's own output; for a
+# platform selected by `abm.type` it is derived first by rule ingest_abm.
+# `phylogas.abm` owns that decision so the Snakefile and the CLI cannot
+# disagree about which file the pipeline reads.
+# --------------------------------------------------------------------------
+try:
+    from phylogas import abm as _abm
+except ImportError:                     # pragma: no cover
+    _abm = None
+
+if _abm is not None:
+    try:
+        GRAPH = _expand(_abm.transmission_log(config))
+        ABM_PLATFORM = _abm.platform(config)
+        ABM_NEEDS_INGEST = _abm.needs_ingest(config)
+        ABM_SOURCE = _expand(_abm.source(config)) if ABM_NEEDS_INGEST else GRAPH
+        # Expanded like every other configured path: the default log name
+        # carries {results_dir}, which itself carries {project_name}, and an
+        # unexpanded brace would read as a Snakemake wildcard.
+        _sidecars = {k: _expand(v) for k, v in
+                     (_abm.sidecars(config) if ABM_NEEDS_INGEST else {}).items()}
+    except _abm.AbmError as _exc:
+        raise WorkflowError(str(_exc))
+else:                                   # pragma: no cover
+    GRAPH = cfg("epihiper.output_csv")
+    ABM_PLATFORM, ABM_NEEDS_INGEST, ABM_SOURCE = "epihiper", False, GRAPH
+    _sidecars = {}
+
+ABM_CHAINS     = _sidecars.get("chains", "")
+ABM_DETECTIONS = _sidecars.get("sim_detections", "")
+
 THRESHOLD     = cfg("genetic_painter.entropy_thresholds")
 PROBMATRIX    = cfg("genetic_painter.probability_matrix")
 def _existing_variant(path):
@@ -466,6 +501,41 @@ rule prep_seeds:
 
 
 # --------------------------------------------------------------------------
+# Stage 0b: ABM ingestion
+#
+# Only created when the configured platform needs it. For EpiHiper the log is
+# the simulation's own output and no rule should claim to produce it -- a rule
+# whose output already exists as a primary input would make Snakemake treat a
+# downloaded replicate as something it could rebuild.
+# --------------------------------------------------------------------------
+if ABM_NEEDS_INGEST:
+
+    rule ingest_abm:
+        """Normalise the simulation platform's output into a transmission log.
+
+        The sidecars are declared as outputs so Snakemake tracks and cleans
+        them, and so a rule that reads the chain labels can depend on this one
+        rather than on their existence.
+        """
+        input:
+            run=ABM_SOURCE,
+        output:
+            log=GRAPH,
+            chains=ABM_CHAINS,
+            detections=ABM_DETECTIONS,
+        params:
+            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            # Not passed to the command -- the adapter reads them from the
+            # config. Declared so changing either, or reinstalling PhyloGAS,
+            # re-ingests rather than leaving a stale log in place.
+            sim_detections=cfg("escape.sim_detections", "ignore"),
+            variant_token=cfg("escape.variant_token", 2),
+            phylogas_version=_pkg_version("phylogas"),
+        shell:
+            "phylogas ingest-abm --config {params.config} --out {output.log}"
+
+
+# --------------------------------------------------------------------------
 # Stage 1: entropy training ("the Map")
 # --------------------------------------------------------------------------
 rule train_entropy:
@@ -500,7 +570,7 @@ rule paint_network:
         unpack(_seed_manifest_input),
         thresholds=THRESHOLD,
         probmatrix=PROBMATRIX,
-        graph=cfg("epihiper.output_csv"),
+        graph=GRAPH,
         seeds=cfg("genetic_painter.seed_fasta"),
     output:
         fasta=PAINTED_FASTA,
@@ -554,7 +624,7 @@ rule simulate_linelist:
         unpack(_rucc_override),
         # Required by simulate_linelist, so inputs rather than params:
         # Snakemake checks them when it builds the DAG.
-        graph=cfg("epihiper.output_csv"),
+        graph=GRAPH,
         people=cfg("population.demographics_file", cfg("population.persontrait_file", "")),
         households=_required_path("population.household_file"),
         ascertain=_required_path("ascertainment.parameters"),
@@ -891,6 +961,42 @@ if cfg("nextstrain.enabled", False):
 # Compares the inferred tree against the painter's ground truth
 # (topological F1, mugration cosine similarity).
 #
+# Where the variant labels come from. "schedule" (the default) matches each
+# transmission component against a real importation schedule, which is what
+# makes prevalence a benchmark: the truth is external to the simulation.
+# "simulation" takes the label from the simulation's own chain attribution
+# instead -- available only for a platform that states one, and a weaker
+# benchmark because the truth then comes from the thing being scored.
+_VARIANT_SOURCE = str(cfg("benchmark.variant_source", "schedule") or "schedule").lower()
+if _VARIANT_SOURCE not in ("schedule", "simulation"):
+    raise WorkflowError(
+        f"benchmark.variant_source is {_VARIANT_SOURCE!r}; expected 'schedule' "
+        f"(the default) or 'simulation'.")
+if _VARIANT_SOURCE == "simulation" and not ABM_CHAINS:
+    raise WorkflowError(
+        f"benchmark.variant_source is 'simulation' but abm.type "
+        f"'{ABM_PLATFORM}' writes no chain labels. Use 'schedule', or a "
+        f"platform whose output states which chain each infection descends "
+        f"from (see docs/abm_platforms.md).")
+
+
+def _variant_label_input(wildcards):
+    """The truth file the labels are read from, by `benchmark.variant_source`."""
+    if _VARIANT_SOURCE == "simulation":
+        # An output of rule ingest_abm, so Snakemake schedules the ingest first.
+        return {"labels": ABM_CHAINS}
+    # benchmark.variant_schedule: the prep-seeds sublineage schedule by
+    # default, or an overlay. ascertainment.schedule_input is the older key
+    # and is still honoured when the new one is absent.
+    return {"schedule": (cfg("benchmark.variant_schedule", "")
+                         or cfg("ascertainment.schedule_input", ""))}
+
+
+def _variant_label_arg(wildcards, input):
+    return (f"--sim-labels {input.labels}" if _VARIANT_SOURCE == "simulation"
+            else f"--schedule {input.schedule}")
+
+
 if ALLEVENTS:
 
  rule assign_variants:
@@ -899,21 +1005,24 @@ if ALLEVENTS:
      Moved here from TwinSampler: these labels are ground truth for prevalence
      estimation, matched against a real importation schedule, and deliberately
      independent of the lineage a genome implies.
+
+     `benchmark.variant_source` chooses between that schedule match and the
+     simulation's own chain attribution.
      """
      input:
+         unpack(_variant_label_input),
          allevents=ALLEVENTS or "",
-         # benchmark.variant_schedule: the prep-seeds sublineage schedule by
-         # default, or an overlay. ascertainment.schedule_input is the older
-         # key and is still honoured when the new one is absent.
-         schedule=(cfg("benchmark.variant_schedule", "")
-                   or cfg("ascertainment.schedule_input", "")),
      output:
          csv=f"{BENCH_DIR}/allevents_variants.csv.xz",
      params:
          mode=cfg("benchmark.variant_mode", "bipartite"),
+         # Which truth the labels come from. Declared so switching source
+         # relabels rather than leaving the previous run's labels in place.
+         source=_VARIANT_SOURCE,
+         arg=_variant_label_arg,
      shell:
          "phylogas assign-variants --allevents {input.allevents} "
-         "--schedule {input.schedule} --mode {params.mode} --out {output.csv}"
+         "{params.arg} --mode {params.mode} --out {output.csv}"
 
 
  rule benchmark_truth:

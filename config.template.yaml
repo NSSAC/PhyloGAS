@@ -175,13 +175,30 @@ seeds:
 # output, the seed schedule and the painted metadata is counted from it.
 # ---------------------------------------------------------------------------
 abm:
+  # Which simulation platform produced the output, and so which adapter reads
+  # it (see docs/abm_platforms.md):
+  #
+  #   epihiper  the transmission log IS the simulation's output
+  #   escape    one row per infection in tree.parquet; `phylogas ingest-abm`
+  #             (rule ingest_abm) derives the log from it first
+  #
+  # Everything downstream of the line list never sees the ABM, so a platform
+  # needs an adapter and nothing else.
   type: "epihiper"
   # EpiHiper's config.json, whose "tickZero" dates tick 0. The bundled
   # experiment used 2020-11-30 for every state, deliberately, so each state's
   # ticks sit on one shared calendar.
   config: "cfg/exp3/config.json"
-  # Only needed for an ABM whose config does not carry the date.
+  # Only needed for an ABM whose config does not carry the date. A platform
+  # that dates its own output (ESCAPE carries date_infected beside
+  # tick_infected) is read from the data, so there is no second copy to drift.
   tick_zero: ""
+  # The EpiHiper-format log the painter and TwinSampler read:
+  # tick,pid,exit_state,contact_pid. For abm.type "epihiper" this is the
+  # simulation's own output and `epihiper.output_csv` below still names it.
+  # For a platform that needs ingesting it is DERIVED, and defaults to
+  # {results_dir}/00_abm/{project_name}.transmission_log.csv.gz.
+  transmission_log: ""
   # The importation schedule the ABM actually ran for the painted variant
   # (absolute ticks, `tick,count`). The "-2" is variant 2, matching
   # genetic_painter.painted_prefix "E2". `prep-seeds --abm-config` writes the
@@ -224,6 +241,52 @@ epihiper:
   #
   # exp3 on Rivanna (0.25 cross-infection cell, replicate_0):
   output_csv: "/project/bii_nssac/epihiper-simulations/pipeline-jc/run/20261026_1/output_root/proj/20261026_1/batch_1/0.25/{population.state}/replicate_0/output.csv.gz"
+
+
+# ---------------------------------------------------------------------------
+# 4b. ESCAPE  (abm.type: "escape")
+#
+# Read only when abm.type is "escape"; ignored otherwise. ESCAPE writes one
+# run per directory, and `tree.parquet` in it is already the transmission tree
+# -- one row per infection, with the infector, the chain root and the clinical
+# course as columns. `phylogas ingest-abm` expands that into the
+# EpiHiper-format log at abm.transmission_log.
+#
+# See docs/abm_platforms.md, which also covers what changes for a disease
+# model that emits a different set of clinical columns.
+# ---------------------------------------------------------------------------
+escape:
+  # The run directory (holding tree.parquet). One run at a time: point this at
+  # the next run and re-ingest rather than listing an ensemble here.
+  run_dir: ""
+
+  # ESCAPE models its own case detection (`tick_identified`, from its
+  # p_detect_* parameters). TwinSampler is this pipeline's ascertainment
+  # model, so including ESCAPE's would stack two lenses and make the line list
+  # incomparable with an EpiHiper run's.
+  #
+  #   ignore  (default) drop tick_identified from the log; TwinSampler
+  #           ascertains from the clinical states alone
+  #   emit    also write the detections into the log as Q<token> states.
+  #           TwinSampler only ascertains states named in
+  #           ascertainment.prefix_override, so add "Q2" there for this to
+  #           have any effect.
+  #
+  # Either way the detections are written to a sidecar beside the log
+  # (<log>.sim_detections.csv), so ESCAPE's lens can be compared against
+  # TwinSampler's without being substituted for it.
+  sim_detections: "ignore"
+
+  # The digit in each synthesised state name. ESCAPE models one pathogen, but
+  # EpiHiper's two-wave runs made the variant part of the state name, and
+  # genetic_painter.painted_prefix ("E2"), ascertainment.prefix_override
+  # (["A2", ...]) and TwinSampler's --target_variant all key on it. Leaving
+  # this at 2 means none of them needs changing.
+  variant_token: 2
+
+  # Include recovery transitions in the log. Harmless either way:
+  # ascertainment.prefix_override filters them out.
+  emit_recovered: true
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +649,21 @@ benchmark:
 
   # Matching strategy for `phylogas assign-variants`: bipartite | temporal
   variant_mode: "bipartite"
+
+  # Where each transmission chain's benchmark label comes from.
+  #
+  #   schedule    (default) match components against variant_schedule below.
+  #               The truth is EXTERNAL to the simulation, which is what makes
+  #               prevalence recovery a benchmark rather than a self-check.
+  #   simulation  take the label from the simulation's own chain attribution
+  #               (ESCAPE's `root_source`: spill | conf), read from the chain
+  #               sidecar `phylogas ingest-abm` writes.
+  #
+  # "simulation" is the weaker benchmark -- the label comes from the thing
+  # being scored -- and not every simulation states one, so a config using it
+  # is less portable. Prefer it only when the question really is "can
+  # surveillance recover the mix of introduction types this run produced".
+  variant_source: "schedule"
 
   # Schedule whose `variant` column becomes each transmission chain's
   # `variant_benchmark` label, the truth the prevalence benchmark scores
