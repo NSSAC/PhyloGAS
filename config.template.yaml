@@ -676,6 +676,15 @@ benchmark:
   #      variant_schedule: "{data_dir}/variant_overlays/Virginia_importation_schedule.csv"
   variant_schedule: "{seeds.output_folder}/{population.state_name}_importation_schedule.csv"
 
+  # Operational Horvitz-Thompson (Hajek) prevalence debiasing in `benchmark truth`.
+  # When true (the default), `AUC_truth_rankings.csv` emits
+  # `stride_variant_prevalence_error_ht_linelist` alongside the raw unweighted
+  # `stride_variant_prevalence_error`, weighting each sequenced specimen by its
+  # inverse line-list stratum sampling fraction N_{W,g}^{LL} / n_{W,g}.
+  ht_prevalence: true
+  ht_strata:
+    - "county"
+
   # --- Ground-truth inputs --------------------------------------------------
   # Each accepts:
   #   "auto"  derive from ascertainment.output and use it if present (default)

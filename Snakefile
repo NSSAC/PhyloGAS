@@ -1045,12 +1045,22 @@ if ALLEVENTS:
           # two different paints into one ranking table. Passing the same list
           # the input: block declares keeps the command and the DAG honest.
           samples=" ".join(_sample_files()),
+          ht_arg=(
+              "--no-ht-prevalence "
+              if not bool(cfg("benchmark.ht_prevalence", True))
+              else (
+                  "--ht-strata " + " ".join(str(x) for x in cfg("benchmark.ht_strata")) + " "
+                  if cfg("benchmark.ht_strata", None)
+                  else ""
+              )
+          ),
       shell:
           "phylogas benchmark truth --samples {params.samples} "
           "--infections {input.infections} --linelist {input.linelist} "
           "--population {input.population} "
           "--start-date $(cat {input.calendar}) "
           f"{MIN_POOL_ARG}"
+          "{params.ht_arg}"
           "--out {output.csv}"
 
 

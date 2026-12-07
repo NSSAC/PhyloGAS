@@ -4,9 +4,12 @@ BeyondBaseline selects which cases to sequence and writes them out with
 ``--save-samples``. This reads those files plus the ABM's hidden transmission
 graph and computes the metrics that need truth:
 
-    stride_variant_prevalence_error  prevalence estimation error, per stride
-    stride_component_coverage        distinct sampled / distinct true
-                                     transmission components, per stride
+    stride_variant_prevalence_error             raw unweighted prevalence L1 error, per stride
+    stride_variant_prevalence_error_ht_linelist operational Horvitz-Thompson (Hajek) prevalence
+                                                L1 error weighted by line-list stratum caseloads
+                                                N_{W,g}^{LL} / n_{W,g} (default on with --linelist)
+    stride_component_coverage                   distinct sampled / distinct true
+                                                transmission components, per stride
     coverage_size_{0,10,100,1000}    Mean Reciprocal Distance, cumulative,
                                      over cases in components larger than N
     8_week_rolling_tree_coverage     Mean Reciprocal Distance, 8-week window
@@ -56,9 +59,12 @@ import re
 import sys
 from pathlib import Path
 
+from typing import Sequence
+
 import numpy as np
 import pandas as pd
 
+from . import prevalence as P
 from . import truth_metrics as T
 from .variants import VARIANT_COLUMN, LEGACY_VARIANT_COLUMN
 
@@ -228,6 +234,10 @@ def score_samples(
     start_date: str | None = None,
     min_pool: int | None = None,
     stratifiers: list[str] | None = None,
+    ht_prevalence: bool = True,
+    ht_strata: Sequence[str] | None = None,
+    ht_max_weight: float | None = None,
+    ht_oracle: bool = False,
 ) -> pd.DataFrame:
     """Score every matching sample set against ABM truth."""
     bb_start, bb_pool = _bb_calendar_defaults()
@@ -279,6 +289,7 @@ def score_samples(
     # The line list is the sampler's pool: it fixes how many weeks it ran.
     if ll is not None and date_field in ll.columns:
         ll_wk = _week_index(ll[date_field], start)
+        ll["_wk"] = ll_wk
     elif date_field in inf.columns:
         ll_wk = inf["_wk"]
     else:
@@ -332,6 +343,33 @@ def score_samples(
                 .drop_duplicates("alias_pid")
                 .set_index("alias_pid")[vcol]
             )
+
+    # Operational Horvitz-Thompson (Hajek) post-stratification histograms,
+    # built once over the line list (and optionally oracle infections) so every
+    # strategy reuses one O(N) stratum count table.
+    ht_ll_cols: list[str] = []
+    ll_stratum_hist: list[pd.Series] | None = None
+    ht_true_cols: list[str] = []
+    true_stratum_hist: list[pd.Series] | None = None
+    if ht_prevalence and true_variants is not None:
+        if ll is not None and "_wk" in ll.columns:
+            ht_ll_cols = P.resolve_ht_strata(ht_strata, ll)
+            if ht_ll_cols:
+                ll_stratum_hist = P.build_weekly_stratum_counts(ll, ht_ll_cols, n_weeks)
+                cap_note = f", max_weight={ht_max_weight}" if ht_max_weight else ""
+                print(f"HT weights : operational line-list post-stratification on "
+                      f"{', '.join(ht_ll_cols)}{cap_note}")
+            else:
+                want_s = ", ".join(ht_strata or P.DEFAULT_HT_STRATA)
+                print(f"  note: line list lacks HT stratum column(s) ({want_s}); "
+                      f"{P.EVAL_PREVALENCE_HT_LINELIST} skipped.")
+        else:
+            print(f"  note: no --linelist; {P.EVAL_PREVALENCE_HT_LINELIST} skipped.")
+
+        if ht_oracle and "_wk" in inf.columns:
+            ht_true_cols = P.resolve_ht_strata(ht_strata, inf)
+            if ht_true_cols:
+                true_stratum_hist = P.build_weekly_stratum_counts(inf, ht_true_cols, n_weeks)
 
     # Demographic groups for the KL metrics, built by BeyondBaseline's own
     # loader so the population recoding and the group keys are identical to
@@ -432,7 +470,43 @@ def score_samples(
                 xs.append(end + 1)
                 ys.append(float((p_hat.reindex(idx, fill_value=0.0)
                                  - p_true.reindex(idx, fill_value=0.0)).abs().sum()))
-            _add("stride_variant_prevalence_error", xs, ys)
+            _add(P.EVAL_PREVALENCE_RAW, xs, ys)
+
+            # Operational Horvitz-Thompson (Hajek) line-list debiasing
+            if ll_stratum_hist is not None and ht_ll_cols:
+                sdf_ht = P.attach_missing_stratum_columns(sdf, ll, ht_ll_cols)
+                if any(c not in sdf_ht.columns for c in ht_ll_cols):
+                    sdf_ht = P.attach_missing_stratum_columns(sdf_ht, inf, ht_ll_cols)
+                if all(c in sdf_ht.columns for c in ht_ll_cols):
+                    xs_ht, ys_ht = [], []
+                    for end in eval_idx:
+                        lo = max(0, end - stride + 1)
+                        s_win = sdf_ht.loc[sdf_ht["_wk"].between(lo, end)]
+                        frame_win = P.sum_stratum_window(ll_stratum_hist, lo, end)
+                        p_hat_ht, _ = P.horvitz_thompson_prevalence(
+                            s_win, frame_win, ht_ll_cols, svcol, max_weight=ht_max_weight
+                        )
+                        p_true = _sum_window(true_variants, lo, end).drop("background", errors="ignore")
+                        xs_ht.append(end + 1)
+                        ys_ht.append(P.l1_prevalence_error(p_hat_ht, p_true))
+                    _add(P.EVAL_PREVALENCE_HT_LINELIST, xs_ht, ys_ht)
+
+            # Optional diagnostic oracle Horvitz-Thompson against true infections
+            if true_stratum_hist is not None and ht_true_cols:
+                sdf_orc = P.attach_missing_stratum_columns(sdf, inf, ht_true_cols)
+                if all(c in sdf_orc.columns for c in ht_true_cols):
+                    xs_orc, ys_orc = [], []
+                    for end in eval_idx:
+                        lo = max(0, end - stride + 1)
+                        s_win = sdf_orc.loc[sdf_orc["_wk"].between(lo, end)]
+                        frame_win = P.sum_stratum_window(true_stratum_hist, lo, end)
+                        p_hat_orc, _ = P.horvitz_thompson_prevalence(
+                            s_win, frame_win, ht_true_cols, svcol, max_weight=ht_max_weight
+                        )
+                        p_true = _sum_window(true_variants, lo, end).drop("background", errors="ignore")
+                        xs_orc.append(end + 1)
+                        ys_orc.append(P.l1_prevalence_error(p_hat_orc, p_true))
+                    _add(P.EVAL_PREVALENCE_HT_TRUE, xs_orc, ys_orc)
 
         # --- stride_component_coverage (figure F) ---------------------------
         # Distinct transmission components among the stride window's samples

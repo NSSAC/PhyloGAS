@@ -1453,6 +1453,10 @@ def cmd_benchmark(args) -> int:
             out_csv=args.out, stride_weeks=args.stride_weeks,
             population=args.population, start_date=args.start_date,
             min_pool=args.min_pool, stratifiers=args.stratifiers,
+            ht_prevalence=args.ht_prevalence,
+            ht_strata=args.ht_strata,
+            ht_max_weight=args.ht_max_weight,
+            ht_oracle=args.ht_oracle,
         )
     elif args.what == "mugration":
         from .benchmark import runner
@@ -1791,23 +1795,20 @@ def _benchmark_contrasts(args) -> int:
         print("\n" + "=" * 72)
         print("Running Homophily, LASSO Weight Attribution & Mugration Mechanism Analysis")
         print("=" * 72)
-        repo_root = Path(__file__).resolve().parents[2]
-        mech_script = repo_root / "scripts" / "homophily_lasso_mechanism.py"
+        from .benchmark.mechanism import run_mechanism_analysis
         mech_outdir = bench_dir / "mechanism"
-        mech_cmd = [
-            sys.executable, str(mech_script),
-            "--state", state,
-            "--infections", str(allevents_variants),
-            "--linelist", str(linelist),
-            "--population", str(population),
-            "--outdir", str(mech_outdir),
-            "--samples", *[str(d) for d in sample_dirs if d.exists()],
-        ]
-        if truth_json and Path(str(truth_json)).exists():
-            mech_cmd += ["--truth", str(truth_json)]
-        rc = _run(mech_cmd, False)
-        if rc != 0:
-            print(f"WARNING: homophily_lasso_mechanism.py exited with status {rc}", file=sys.stderr)
+        try:
+            run_mechanism_analysis(
+                infections_path=allevents_variants,
+                outdir=mech_outdir,
+                state_label=state,
+                linelist_path=linelist if Path(linelist).exists() else None,
+                population_path=population if Path(population).exists() else None,
+                truth_mugration_path=truth_json if (truth_json and Path(str(truth_json)).exists()) else None,
+                sample_specs=[str(d) for d in sample_dirs if d.exists()],
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: mechanism analysis failed ({type(exc).__name__}: {exc})", file=sys.stderr)
 
     # ---- Step 3: Mugration Benchmark across all contrast arms ------------
     if not args.skip_mugration:
@@ -1835,6 +1836,8 @@ def _benchmark_contrasts(args) -> int:
             from .benchmark.truth_runner import score_samples
             truth_out = bench_dir / "AUC_truth_rankings_contrasts.csv"
             mp_val = int(min_pool) if (min_pool is not None and str(min_pool).strip()) else None
+            ht_on = bool(cfg.get("benchmark.ht_prevalence", default=True))
+            ht_strata_cfg = cfg.get("benchmark.ht_strata", default=None)
             score_samples(
                 samples_globs=sample_globs,
                 infections=str(allevents_variants),
@@ -1843,6 +1846,8 @@ def _benchmark_contrasts(args) -> int:
                 population=str(population),
                 start_date=str(start_date_str),
                 min_pool=mp_val,
+                ht_prevalence=ht_on,
+                ht_strata=ht_strata_cfg,
             )
         else:
             print("\nSkipping truth benchmark (allevents_variants missing).", file=sys.stderr)
@@ -2008,25 +2013,20 @@ def _benchmark_canonical(args) -> int:
         print("\n" + "=" * 72)
         print("Running Mechanism & Parsimony Flow Evaluation on Canonical Arms")
         print("=" * 72)
-        repo_root = Path(__file__).resolve().parents[2]
-        mech_script = repo_root / "scripts" / "homophily_lasso_mechanism.py"
+        from .benchmark.mechanism import run_mechanism_analysis
         mech_outdir = bench_dir / "canonical_pools"
-        mech_cmd = [
-            sys.executable, str(mech_script),
-            "--state", f"{state}_canonical",
-            "--infections", str(allevents_variants),
-            "--outdir", str(mech_outdir),
-            "--samples", *matched_files,
-        ]
-        if Path(linelist_cfg).exists():
-            mech_cmd += ["--linelist", str(linelist_cfg)]
-        if Path(population).exists():
-            mech_cmd += ["--population", str(population)]
-        if truth_json and Path(str(truth_json)).exists():
-            mech_cmd += ["--truth", str(truth_json)]
-        rc = _run(mech_cmd, False)
-        if rc != 0:
-            print(f"WARNING: homophily_lasso_mechanism.py exited with status {rc}", file=sys.stderr)
+        try:
+            run_mechanism_analysis(
+                infections_path=allevents_variants,
+                outdir=mech_outdir,
+                state_label=f"{state}_canonical",
+                linelist_path=linelist_cfg if Path(linelist_cfg).exists() else None,
+                population_path=population if Path(population).exists() else None,
+                truth_mugration_path=truth_json if (truth_json and Path(str(truth_json)).exists()) else None,
+                sample_specs=matched_files,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: mechanism analysis failed ({type(exc).__name__}: {exc})", file=sys.stderr)
 
     # ---- Step 3: Mugration Benchmark -------------------------------------
     if not args.skip_mugration:
@@ -2055,6 +2055,8 @@ def _benchmark_canonical(args) -> int:
             truth_out = bench_dir / "AUC_truth_rankings_canonical.csv"
             pop_arg = str(population) if Path(population).exists() else None
             ll_arg = str(linelist_cfg) if Path(linelist_cfg).exists() else None
+            ht_on = bool(cfg.get("benchmark.ht_prevalence", default=True))
+            ht_strata_cfg = cfg.get("benchmark.ht_strata", default=None)
             score_samples(
                 samples_globs=sample_globs,
                 infections=str(allevents_variants),
@@ -2063,6 +2065,8 @@ def _benchmark_canonical(args) -> int:
                 population=pop_arg,
                 start_date=str(start_date_str),
                 min_pool=min_pool_val,
+                ht_prevalence=ht_on,
+                ht_strata=ht_strata_cfg,
             )
         else:
             print("\nSkipping truth benchmark (allevents_variants missing).", file=sys.stderr)
@@ -3051,6 +3055,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="The sampler's --min-pool (default: BeyondBaseline's)")
     b.add_argument("--stratifiers", nargs="+", default=None,
                    help="The sampler's --stratifiers (default: age race county sex)")
+    b.add_argument("--ht-prevalence", dest="ht_prevalence", action="store_true",
+                   default=True,
+                   help="Also emit operational Horvitz-Thompson (Hajek) line-list "
+                        "debiased prevalence error (default: ON when --linelist is given)")
+    b.add_argument("--no-ht-prevalence", dest="ht_prevalence", action="store_false",
+                   help="Disable Horvitz-Thompson prevalence evaluation")
+    b.add_argument("--ht-strata", dest="ht_strata", nargs="+", default=None,
+                   help="Stratum columns for Horvitz-Thompson weighting (default: county)")
+    b.add_argument("--ht-max-weight", dest="ht_max_weight", type=float, default=None,
+                   help="Optional upper cap on raw N_{W,g}/n_{W,g} Horvitz-Thompson weights")
+    b.add_argument("--ht-oracle", dest="ht_oracle", action="store_true", default=False,
+                   help="Also emit diagnostic oracle Horvitz-Thompson prevalence error "
+                        "weighted by true stratum infections")
     b.add_argument("--out", default=None, help="Output CSV (AUC_truth_rankings.csv)")
     b.set_defaults(func=cmd_benchmark)
 
