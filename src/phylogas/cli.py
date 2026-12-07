@@ -226,8 +226,89 @@ def cmd_train(args) -> int:
 # phylogas prep-seeds
 # --------------------------------------------------------------------------
 def cmd_prep_seeds(args) -> int:
-    """Stage 0: fetch seed sequences and build an importation schedule."""
-    cfg = _load_config(args) if args.config else None
+    """Stage 0: fetch seed sequences (ClusterTracker) or stage local pathogen seeds."""
+    cfg = _load_config(args) if args.config and Path(args.config).exists() else None
+    mode = str(
+        _cfg_or_flag(cfg, "seeds.mode", getattr(args, "mode", None), "clustertracker")
+        or "clustertracker"
+    ).strip().lower()
+
+    if mode == "local_fasta":
+        from .seqprep import local_seeds
+
+        out_fasta = getattr(args, "out", None) or (
+            cfg.get("genetic_painter.seed_fasta", default=None) if cfg else None
+        )
+        if not out_fasta:
+            sys.exit(
+                "ERROR: seeds.mode is 'local_fasta'; provide --out or set "
+                "genetic_painter.seed_fasta in config."
+            )
+        source_fasta = getattr(args, "source_fasta", None) or (
+            cfg.get("seeds.source_fasta", default=None) if cfg else None
+        )
+        by_root = cfg.get("seeds.source_fasta_by_root_source", default=None) if cfg else None
+        ref_fasta = getattr(args, "reference", None) or (
+            cfg.get("genetic_painter.reference_fasta", default=None) if cfg else None
+        )
+        graph_csv = getattr(args, "graph", None)
+        chains_csv = getattr(args, "chains", None)
+        if graph_csv is None and cfg is not None:
+            try:
+                cand_log = _abm.transmission_log(cfg)
+                if cand_log and Path(cand_log).exists():
+                    graph_csv = cand_log
+                sc = _abm.sidecars(cfg)
+                if chains_csv is None and sc.get("chains") and Path(sc["chains"]).exists():
+                    chains_csv = sc["chains"]
+            except _abm.AbmError:
+                pass
+        painted_prefix = str(
+            _cfg_or_flag(cfg, "genetic_painter.painted_prefix", getattr(args, "painted_prefix", None), "E2")
+            or "E2"
+        )
+        sampling = str(
+            _cfg_or_flag(cfg, "seeds.sampling", getattr(args, "sampling", None), "cycle")
+            or "cycle"
+        )
+        seed_val = int(_cfg_or_flag(cfg, "random_seed", getattr(args, "seed", None), 42) or 42)
+        qc_val = str(_cfg_or_flag(cfg, "seeds.qc", args.seed_qc, "basic") or "basic")
+        max_amb = float(_cfg_or_flag(cfg, "seeds.max_ambiguous", args.max_ambiguous, 0.05) or 0.05)
+        req_len = bool(cfg.get("seeds.require_aligned_length", default=True)) if cfg else True
+        start_date = _cfg_or_flag(cfg, "genetic_painter.start_date", None, "2021-01-01")
+        start_tick = int(_cfg_or_flag(cfg, "genetic_painter.start_tick", None, 0) or 0)
+        out_sched = getattr(args, "out_schedule", None) or (
+            cfg.get("benchmark.variant_schedule", default=None) if cfg else None
+        )
+        if args.dry_run:
+            print(
+                f"[dry-run] prep-seeds local_fasta: source={source_fasta or by_root} "
+                f"-> out={out_fasta} (graph={graph_csv}, sampling={sampling})"
+            )
+            return 0
+        try:
+            local_seeds.prepare_local_seeds(
+                out_fasta=out_fasta,
+                source_fasta=source_fasta,
+                source_fasta_by_root_source=by_root,
+                reference_fasta=ref_fasta,
+                graph_csv=graph_csv,
+                chains_csv=chains_csv,
+                painted_prefix=painted_prefix,
+                sampling=sampling,
+                seed=seed_val,
+                qc_mode=qc_val,
+                max_ambiguous=max_amb,
+                require_aligned_length=req_len,
+                start_date=str(start_date) if start_date else None,
+                start_tick=start_tick,
+                out_schedule=out_sched,
+                num_seeds=getattr(args, "num_seeds", None),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            sys.exit(f"ERROR: {exc}")
+        return 0
+
     script = _PKG / "seqprep" / "seq_prep.py"
     cmd = [sys.executable, "-u", str(script)]
     pairs = [
@@ -271,6 +352,21 @@ def cmd_prep_seeds(args) -> int:
 # --------------------------------------------------------------------------
 # phylogas subset-fasta
 # --------------------------------------------------------------------------
+def cmd_filter_viable_linelist(args) -> int:
+    """Filter a TwinSampler line list down to rows with `specimen_viable == 1`."""
+    from .sampling_canonical import filter_viable_linelist
+
+    if args.dry_run:
+        print(f"[dry-run] filter-viable-linelist: {args.linelist} -> {args.out}")
+        return 0
+    n_tot, n_kept = filter_viable_linelist(
+        args.linelist, args.out, viable_col=args.column
+    )
+    pct = (100.0 * n_kept / n_tot) if n_tot else 100.0
+    print(f"Filtered viable specimens: {n_kept:,} / {n_tot:,} ({pct:.1f}%) -> {args.out}")
+    return 0
+
+
 def cmd_subset_fasta(args) -> int:
     """Stage 5: pull the sampled strains out of the full ground-truth FASTA."""
     script = _PKG / "seqprep" / "subset_fasta_streaming.py"
@@ -931,6 +1027,12 @@ def cmd_validate_config(args) -> int:
     pending = []
     print("\nInput files:")
 
+    seed_mode = str(cfg.get("seeds.mode", default="clustertracker") or "clustertracker").strip().lower()
+    if seed_mode == "local_fasta" and cfg.get("seeds.source_fasta", default=None):
+        checks.append(("seeds.source_fasta", "donor seed FASTA (local_fasta)"))
+        fixes["donor seed FASTA (local_fasta)"] = "point seeds.source_fasta at an aligned donor FASTA"
+        built.add("seed FASTA")
+
     # Resolved rather than looked up directly: these are produced under one
     # config key and read under another (see _seed_fasta_path).
     seed_found, seed_where = _seed_fasta_path(cfg)
@@ -947,6 +1049,9 @@ def cmd_validate_config(args) -> int:
                 print(f"         (found via {note})")
         elif shown is None:
             print(f"  [ -- ] {label:32s} (not configured)")
+        elif label in built:
+            print(f"  [todo] {label:32s} {shown}")
+            pending.append(label)
         else:
             print(f"  [MISS] {label:32s} {shown}")
             missing.append(label)
@@ -1550,11 +1655,22 @@ def _benchmark_outbreaks(args) -> int:
     import csv as _csv
     from .benchmark import outbreak_prep as op
 
-    _, state, results_dir, bench_dir, infections, painted_fasta, ref_fasta, linelist, _, ncov_dir = _resolve_state_paths(args)
+    cfg, state, results_dir, bench_dir, infections, painted_fasta, ref_fasta, linelist, _, ncov_dir = _resolve_state_paths(args)
     ob_root = Path(args.outdir) if args.outdir else (results_dir / "07_outbreak_bench")
     step = args.step
 
     if step == "prep":
+        pcfg = op.OutbreakPathogenConfig(
+            root_id=getattr(args, "root_id", None) or cfg.get("benchmark.outbreaks.root_id", default=None),
+            root_date=getattr(args, "root_date", None) or cfg.get("benchmark.outbreaks.root_date", default=None),
+            genome_length=cfg.get("benchmark.outbreaks.genome_length", default=None),
+            clock_rate_yr=getattr(args, "clock_rate", None) or cfg.get("benchmark.outbreaks.clock_rate_yr", default=None),
+            fix_augur_clock=bool(cfg.get("benchmark.outbreaks.fix_augur_clock", default=False)),
+            gi_mean_days=getattr(args, "gi_mean", None) or cfg.get("benchmark.outbreaks.gi_mean_days", default=None),
+            gi_sd_days=getattr(args, "gi_sd", None) or cfg.get("benchmark.outbreaks.gi_sd_days", default=None),
+            sojourn_mean_days=float(cfg.get("benchmark.outbreaks.sojourn_mean_days", default=op.DEFAULT_SARSCOV2_SOJOURN_MEAN_DAYS) or op.DEFAULT_SARSCOV2_SOJOURN_MEAN_DAYS),
+            sojourn_sd_days=float(cfg.get("benchmark.outbreaks.sojourn_sd_days", default=op.DEFAULT_SARSCOV2_SOJOURN_SD_DAYS) or op.DEFAULT_SARSCOV2_SOJOURN_SD_DAYS),
+        )
         op.prepare_state_outbreaks(
             state=state,
             infections_path=infections,
@@ -1567,6 +1683,7 @@ def _benchmark_outbreaks(args) -> int:
             sampling_rates=args.sampling_rates,
             max_cluster_snps=args.max_cluster_snps,
             seed=args.seed,
+            pathogen_cfg=pcfg,
         )
     elif step == "nextstrain":
         if not args.workdir:
@@ -1953,9 +2070,23 @@ def _benchmark_canonical(args) -> int:
 
     strides = tuple(args.strides) if args.strides else (1, 4)
     strategies = tuple(args.strategies) if args.strategies else CANONICAL_STRATEGIES
+    vmode = str(
+        getattr(args, "viability_mode", None)
+        or cfg.get("sampling.viability_mode", default="auto")
+        or "auto"
+    )
+    sim_det_path = getattr(args, "sim_detections", None)
+    if not sim_det_path:
+        try:
+            sc = _abm.sidecars(cfg)
+            if sc.get("detections") and Path(sc["detections"]).exists():
+                sim_det_path = sc["detections"]
+        except _abm.AbmError:
+            pass
     pool_cfg = PoolConfig(
         sentinel_k_hubs=int(args.sentinel_hubs),
         convenience_k_hubs=int(args.convenience_hubs),
+        viability_mode=vmode,
     )
 
     print("=" * 72)
@@ -1994,6 +2125,7 @@ def _benchmark_canonical(args) -> int:
                 diagnostics_dir=bench_dir / "canonical_pools",
                 state_label=state,
                 synthesize_ascertainment_from_test_prob=use_synth_ascertainment,
+                sim_detections_path=sim_det_path,
             )
 
     # Include canonical sample sets plus existing 1S__surs / 4S__surs (if present) for direct comparison
@@ -3002,7 +3134,44 @@ def build_parser() -> argparse.ArgumentParser:
                     action="store_true", default=None,
                     help="Skip TLS verification for the cluster TSV. Workaround for the "
                          "expired clustertracker.gi.ucsc.edu certificate.")
+    sp.add_argument("--mode", dest="mode", default=None,
+                    choices=["clustertracker", "local_fasta"],
+                    help="Seed source mode: 'clustertracker' (default SARS-CoV-2 UCSC "
+                         "ClusterTracker) or 'local_fasta' (pathogen-agnostic donor FASTA)")
+    sp.add_argument("--source-fasta", dest="source_fasta", default=None,
+                    help="Local donor seed FASTA for --mode local_fasta (config: seeds.source_fasta)")
+    sp.add_argument("--out", dest="out", default=None,
+                    help="Output seed FASTA path for --mode local_fasta (default: genetic_painter.seed_fasta)")
+    sp.add_argument("--out-schedule", dest="out_schedule", default=None,
+                    help="Optional output schedule CSV for --mode local_fasta")
+    sp.add_argument("--reference", dest="reference", default=None,
+                    help="Reference FASTA for length validation in --mode local_fasta")
+    sp.add_argument("--graph", dest="graph", default=None,
+                    help="ABM transmission log to pair root introductions against in --mode local_fasta")
+    sp.add_argument("--chains", dest="chains", default=None,
+                    help="Optional ABM chains sidecar (<log>.chains.csv) for root_source stratification")
+    sp.add_argument("--painted-prefix", dest="painted_prefix", default=None,
+                    help="Exposure state prefix for root introductions (default: genetic_painter.painted_prefix)")
+    sp.add_argument("--sampling", dest="sampling", default=None,
+                    choices=["cycle", "random"],
+                    help="How donor sequences are drawn across introductions (default: cycle)")
+    sp.add_argument("--num-seeds", dest="num_seeds", type=int, default=None,
+                    help="Explicit seed count to emit when no --graph is given")
+    sp.add_argument("--seed", dest="seed", type=int, default=None,
+                    help="Random seed for --sampling random")
     sp.set_defaults(func=cmd_prep_seeds)
+
+    # -- filter-viable-linelist -------------------------------------------
+    sp = sub.add_parser(
+        "filter-viable-linelist",
+        help="Filter a TwinSampler line list to sequence-viable specimens (specimen_viable == 1)",
+    )
+    add_common(sp)
+    sp.add_argument("--linelist", required=True, help="Input TwinSampler line list CSV (.xz/.gz/plain)")
+    sp.add_argument("--out", required=True, help="Filtered output CSV (.xz/.gz/plain)")
+    sp.add_argument("--column", default="specimen_viable",
+                    help="Viability indicator column (default: specimen_viable)")
+    sp.set_defaults(func=cmd_filter_viable_linelist)
 
     # -- subset-fasta -----------------------------------------------------
     sp = sub.add_parser("subset-fasta", help="Stage 5: subset FASTA by sampled metadata")
@@ -3227,6 +3396,12 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--strategies", nargs="+", default=None, help="Subset of canonical strategies to run")
     b.add_argument("--sentinel-hubs", dest="sentinel_hubs", type=int, default=6, help="Number of regional sentinel lab hubs (default: 6)")
     b.add_argument("--convenience-hubs", dest="convenience_hubs", type=int, default=2, help="Number of pre-sentinel convenience hubs (default: 2)")
+    b.add_argument("--viability-mode", dest="viability_mode", default=None,
+                   choices=["auto", "linelist", "off", "legacy_covid"],
+                   help="Specimen viability handling: 'auto' (uses TwinSampler specimen_viable when present), "
+                        "'linelist', 'off' (pure lab routing, no Ct drop-off), or 'legacy_covid'")
+    b.add_argument("--sim-detections", dest="sim_detections", default=None,
+                   help="Optional ESCAPE <log>.sim_detections.csv sidecar for the 'sim_detected' strategy")
     b.add_argument("--seed", type=int, default=None, help="Override random seed")
     b.add_argument("--force-resample", dest="force_resample", action="store_true", help="Regenerate sample CSVs even if present")
     b.add_argument("--skip-sampling", dest="skip_sampling", action="store_true", help="Skip sampling and score existing files")
@@ -3305,6 +3480,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="SNP threshold for pre-isolating the focal outbreak cluster (default: 3)")
     b.add_argument("--threads", type=int, default=4, help="Threads for augur tree (default: 4)")
     b.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026)")
+    b.add_argument("--root-id", dest="root_id", default=None,
+                   help="Override outgroup root ID (default: parsed from genetic_painter.reference_fasta)")
+    b.add_argument("--root-date", dest="root_date", default=None,
+                   help="Override outgroup root date YYYY-MM-DD")
+    b.add_argument("--clock-rate", dest="clock_rate", type=float, default=None,
+                   help="Override pathogen clock rate in subs/site/year")
+    b.add_argument("--gi-mean", dest="gi_mean", type=float, default=None,
+                   help="Override generation interval mean in days")
+    b.add_argument("--gi-sd", dest="gi_sd", type=float, default=None,
+                   help="Override generation interval SD in days")
     b.add_argument("--out", default=None, help="Optional output CSV override")
     b.set_defaults(func=cmd_benchmark)
 

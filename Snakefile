@@ -465,38 +465,85 @@ rule paint_only:
 # --------------------------------------------------------------------------
 # Stage 0: seed acquisition
 # --------------------------------------------------------------------------
-rule prep_seeds:
-    """Fetch seed sequences for the variant of interest and build a schedule.
+_SEED_MODE = str(cfg("seeds.mode", "clustertracker") or "clustertracker").strip().lower()
+if _SEED_MODE not in ("clustertracker", "local_fasta"):
+    raise WorkflowError(
+        f"seeds.mode is {_SEED_MODE!r}; expected 'clustertracker' (default) or 'local_fasta'."
+    )
 
-    Seed QC (seeds.qc: nextclade) wants nextclade from the ncov checkout, but
-    that is deliberately NOT declared as an input. Seeds are long-lived and
-    the checkout is not: making it a dependency would re-fetch every seed
-    whenever the checkout was re-cloned, changing the seed FASTA and forcing
-    a repaint. slurm/prepare_inputs.sh runs `phylogas ncov-checkout` before
-    Snakemake, so it is there in practice; when it is not, the screen says so
-    and falls back (see seqprep/seed_qc.py).
-    """
-    output:
-        # The seed FASTA, not the folder that holds it. All five states write
-        # their own state-prefixed files into one shared seeds directory, and
-        # Snakemake deletes a directory() output before the rule runs -- so a
-        # directory output here would take the other four states' seeds with
-        # it the moment any one state's seeds needed regenerating.
-        seeds=cfg("genetic_painter.seed_fasta"),
-    params:
-        folder=cfg("seeds.output_folder", "data/importations/sequences"),
-        state=cfg("population.state_name", "Virginia"),
-        pango=cfg("variant.pango", "B.1.617.2"),
-        outlier=cfg("seeds.outlier_method", "none"),
-        config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
-        # Absolute ticks come from the ABM's own config, so the seed schedule
-        # and the EpiHiper output share one calendar.
-        abm_arg=(f" --abm-config {cfg('abm.config')}" if cfg("abm.config", "") else ""),
-    shell:
-        "phylogas prep-seeds --config {params.config} "
-        "--state {params.state} --pango {params.pango} "
-        "--outlier-method {params.outlier} --seed-mode "
-        "--output-folder {params.folder}{params.abm_arg}"
+_LOCAL_SEED_SOURCE = str(cfg("seeds.source_fasta", "") or "").strip()
+_LOCAL_SEED_BY_ROOT = cfg("seeds.source_fasta_by_root_source", None) or {}
+
+
+def _local_seed_inputs(wildcards):
+    ins = {"graph": GRAPH}
+    if ABM_NEEDS_INGEST and ABM_CHAINS:
+        ins["chains"] = ABM_CHAINS
+    if _LOCAL_SEED_SOURCE:
+        ins["source_fasta"] = _LOCAL_SEED_SOURCE
+    if isinstance(_LOCAL_SEED_BY_ROOT, dict):
+        for k, v in sorted(_LOCAL_SEED_BY_ROOT.items()):
+            if v:
+                ins[f"pool_{k}"] = str(v)
+    return ins
+
+
+if _SEED_MODE == "clustertracker":
+
+    rule prep_seeds:
+        """Fetch seed sequences for the variant of interest and build a schedule.
+
+        Seed QC (seeds.qc: nextclade) wants nextclade from the ncov checkout, but
+        that is deliberately NOT declared as an input. Seeds are long-lived and
+        the checkout is not: making it a dependency would re-fetch every seed
+        whenever the checkout was re-cloned, changing the seed FASTA and forcing
+        a repaint. slurm/prepare_inputs.sh runs `phylogas ncov-checkout` before
+        Snakemake, so it is there in practice; when it is not, the screen says so
+        and falls back (see seqprep/seed_qc.py).
+        """
+        output:
+            # The seed FASTA, not the folder that holds it. All five states write
+            # their own state-prefixed files into one shared seeds directory, and
+            # Snakemake deletes a directory() output before the rule runs -- so a
+            # directory output here would take the other four states' seeds with
+            # it the moment any one state's seeds needed regenerating.
+            seeds=cfg("genetic_painter.seed_fasta"),
+        params:
+            folder=cfg("seeds.output_folder", "data/importations/sequences"),
+            state=cfg("population.state_name", "Virginia"),
+            pango=cfg("variant.pango", "B.1.617.2"),
+            outlier=cfg("seeds.outlier_method", "none"),
+            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            # Absolute ticks come from the ABM's own config, so the seed schedule
+            # and the EpiHiper output share one calendar.
+            abm_arg=(f" --abm-config {cfg('abm.config')}" if cfg("abm.config", "") else ""),
+        shell:
+            "phylogas prep-seeds --config {params.config} "
+            "--state {params.state} --pango {params.pango} "
+            "--outlier-method {params.outlier} --seed-mode "
+            "--output-folder {params.folder}{params.abm_arg}"
+
+elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
+    # When seeds.mode is 'local_fasta' and a donor pool is configured via
+    # seeds.source_fasta (or seeds.source_fasta_by_root_source), expand and
+    # screen one seed genome per ABM root introduction into genetic_painter.seed_fasta.
+    # If neither donor key is set, genetic_painter.seed_fasta is treated as an
+    # already-present primary input file on disk (no rule claims to overwrite it).
+    rule prep_seeds:
+        """Screen local donor FASTA(s) and pair one seed genome per ABM root introduction."""
+        input:
+            unpack(_local_seed_inputs),
+        output:
+            seeds=cfg("genetic_painter.seed_fasta"),
+        params:
+            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            sampling=cfg("seeds.sampling", "cycle"),
+            seed=cfg("random_seed", 42),
+            painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+            chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
+        shell:
+            "phylogas prep-seeds --config {params.config} --mode local_fasta "
+            "--graph {input.graph}{params.chains_arg} --out {output.seeds}"
 
 
 
@@ -708,13 +755,32 @@ rule sampling_calendar:
         "--out {output}"
 
 
+_SAMPLING_VIABLE_ONLY = bool(cfg("sampling.viable_only", False))
+SAMPLING_LINELIST = (
+    f"{SAMPLE_DIR}/linelist_viable.csv.xz" if _SAMPLING_VIABLE_ONLY else LINELIST
+)
+
+if _SAMPLING_VIABLE_ONLY:
+
+    rule filter_viable_linelist:
+        """Restrict the sampler's candidate swab pool to `specimen_viable == 1`,
+        while leaving the full reported `LINELIST` intact for Horvitz-Thompson
+        and KL denominators in `benchmark_truth`."""
+        input:
+            linelist=LINELIST,
+        output:
+            viable=SAMPLING_LINELIST,
+        shell:
+            "phylogas filter-viable-linelist --linelist {input.linelist} --out {output.viable}"
+
+
 rule sample_scenarios:
     """Select which cases get sequenced, under a fixed budget.
 
     Provided by the BeyondBaseline package (installed via environment.yml).
     """
     input:
-        linelist=LINELIST,
+        linelist=SAMPLING_LINELIST,
         population=cfg("population.demographics_file", cfg("population.persontrait_file", "")),
         calendar=SAMPLING_CALENDAR,
     output:

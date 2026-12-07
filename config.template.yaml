@@ -102,6 +102,19 @@ variant:
 # 3. Seed acquisition  (phylogas prep-seeds)
 # ---------------------------------------------------------------------------
 seeds:
+  # Seed acquisition mode:
+  #   clustertracker  (default) SARS-CoV-2 UCSC ClusterTracker TSV + Cov-Spectrum + Pango
+  #   local_fasta     pathogen-agnostic donor FASTA(s), screened against
+  #                   genetic_painter.reference_fasta and paired 1:1 across ABM
+  #                   root introductions (supports ESCAPE `root_source` pools).
+  mode: "clustertracker"
+  # For `mode: "local_fasta"` only:
+  #   source_fasta: "{data_dir}/pathogen/donor_seeds.fasta"
+  #   source_fasta_by_root_source:
+  #     spill: "{data_dir}/pathogen/zoonotic_spill_seeds.fasta"
+  #     conf:  "{data_dir}/pathogen/human_travel_seeds.fasta"
+  #   sampling: "cycle"         # "cycle" (round-robin) | "random" (with replacement)
+  #   require_aligned_length: true
   output_folder: "{data_dir}/importations/sequences"
   # Skip TLS verification when fetching the UCSC cluster TSV. The
   # clustertracker.gi.ucsc.edu certificate expired 2025-07-02; until it is
@@ -509,6 +522,10 @@ ascertainment:
 sampling:
   algorithms: ["surs", "lasso_greedy"]
   batch_size: 400
+  # When true, filter TwinSampler's line list to `specimen_viable == 1` before
+  # passing candidate swabs to BeyondBaseline (`scenarios-runner`), while
+  # keeping the full reported line list for Horvitz-Thompson and KL scoring.
+  viable_only: false
   # Not wired yet: the pipeline draws one sample set per recipe. Kept so
   # configs that set it still load.
   replicates: 5
@@ -705,3 +722,16 @@ benchmark:
   # ABM mugration truth matrix. TwinSampler writes this only when the events
   # carry a county column, so "auto" may legitimately resolve to nothing.
   truth_mugration: "auto"
+
+  # Pathogen overrides for focal outbreak reconstruction (`phylogas benchmark outbreaks`).
+  # Omitted keys are derived automatically from `genetic_painter.reference_fasta`
+  # (`root_id`, `genome_length`) and Stage 05's `clock_estimates.csv` /
+  # `sequence_divergence.csv` (`clock_rate_yr`, `gi_mean_days`, `gi_sd_days`).
+  # outbreaks:
+  #   root_id: null
+  #   root_date: null
+  #   genome_length: null
+  #   clock_rate_yr: null
+  #   fix_augur_clock: false
+  #   gi_mean_days: null
+  #   gi_sd_days: null

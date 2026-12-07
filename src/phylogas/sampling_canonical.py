@@ -95,6 +95,20 @@ class PoolConfig:
     convenience_mult_outbreak: float = 1.60
     convenience_outbreak_min_cases: int = 50
 
+    # Specimen viability handling:
+    #   "auto"         : if TwinSampler wrote `specimen_viable` on the line list,
+    #                    gate candidate swabs by `specimen_viable == 1` and treat
+    #                    sentinel routing as pure spatial catchment (1.0 across
+    #                    tiers); otherwise fall back to "legacy_covid" so older
+    #                    line lists without `specimen_viable` reproduce identically.
+    #   "linelist"     : require/use `specimen_viable` column (1 if absent), no
+    #                    hardcoded COVID tier penalties on sentinel routing.
+    #   "off"          : disable all specimen-viability penalties (1.0 across tiers,
+    #                    pure spatial/hospital routing for disease-agnostic runs).
+    #   "legacy_covid" : always apply `sentinel_mult_*` / `convenience_mult_*`
+    #                    SARS-CoV-2 tier multipliers regardless of `specimen_viable`.
+    viability_mode: str = "auto"
+
 
 def open_text_auto(path: Path | str, mode: str = "rt"):
     p = str(path)
@@ -263,27 +277,37 @@ def _draw_window_indices(
     strategy: str,
     budget: int,
     rng: random.Random,
+    row_viable: list[int] | None = None,
+    ship_sim_det: list[int] | None = None,
 ) -> list[int]:
     """Select up to ``budget`` row indices without replacement for one stride window."""
     if not win_indices or budget <= 0:
         return []
 
+    def _is_viable(idx: int) -> bool:
+        return True if row_viable is None else (row_viable[idx] == 1)
+
     if strategy == "convenience":
-        pool = [i for i in win_indices if ship_conv[i] == 1]
+        pool = [i for i in win_indices if ship_conv[i] == 1 and _is_viable(i)]
         return sorted(pool) if len(pool) <= budget else sorted(rng.sample(pool, budget))
 
     if strategy == "sentinel":
-        pool = [i for i in win_indices if ship_sent[i] == 1]
+        pool = [i for i in win_indices if ship_sent[i] == 1 and _is_viable(i)]
+        return sorted(pool) if len(pool) <= budget else sorted(rng.sample(pool, budget))
+
+    if strategy == "sim_detected":
+        det_flags = ship_sim_det if ship_sim_det is not None else [1] * (max(win_indices) + 1)
+        pool = [i for i in win_indices if det_flags[i] == 1 and _is_viable(i)]
         return sorted(pool) if len(pool) <= budget else sorted(rng.sample(pool, budget))
 
     if strategy == "statewide_surs":
-        pool = list(win_indices)
+        pool = [i for i in win_indices if _is_viable(i)]
         return sorted(pool) if len(pool) <= budget else sorted(rng.sample(pool, budget))
 
     if strategy in ("sentinel_caseprop", "sentinel_geocap"):
-        pool = [i for i in win_indices if ship_sent[i] == 1]
+        pool = [i for i in win_indices if ship_sent[i] == 1 and _is_viable(i)]
     elif strategy in ("statewide_geocap", "statewide_caseprop"):
-        pool = list(win_indices)
+        pool = [i for i in win_indices if _is_viable(i)]
     else:
         raise ValueError(f"Unknown canonical strategy: {strategy}")
 
@@ -316,6 +340,39 @@ def _draw_window_indices(
     return sorted(picked)
 
 
+def _map_severity_label(raw: str) -> str | None:
+    s = raw.strip().lower()
+    if not s:
+        return None
+    if s in ("severe", "inpatient", "hospitalized", "critical"):
+        return "inpatient"
+    if s in ("asymptomatic", "asymp", "subclinical", "presymptomatic"):
+        return "asymp"
+    if s in ("mild", "outpatient", "symptomatic"):
+        return "outpatient"
+    return None
+
+
+def _read_sim_detection_aliases(sidecar_path: Path | str | None) -> set[str]:
+    """Read ``alias_pid`` values from ESCAPE's ``<log>.sim_detections.csv`` sidecar."""
+    if not sidecar_path or not Path(sidecar_path).exists():
+        return set()
+    out: set[str] = set()
+    with open_text_auto(sidecar_path, "rt") as fh:
+        first = fh.readline()
+        if not first:
+            return out
+        dl = "\t" if first.count("\t") > first.count(",") else ","
+        hdr = [c.strip() for c in next(csv.reader([first], delimiter=dl))]
+        if "alias_pid" not in hdr:
+            return out
+        ia = hdr.index("alias_pid")
+        for row in csv.reader(fh, delimiter=dl):
+            if len(row) > ia and row[ia].strip():
+                out.add(row[ia].strip())
+    return out
+
+
 def run_canonical_from_csv(
     linelist_path: Path | str,
     outdir: Path | str,
@@ -331,6 +388,7 @@ def run_canonical_from_csv(
     diagnostics_dir: Path | str | None = None,
     state_label: str = "state",
     synthesize_ascertainment_from_test_prob: bool = False,
+    sim_detections_path: Path | str | None = None,
 ) -> tuple[list[Path], dict]:
     """Stream ``linelist_path`` once, assign ``ship_sentinel`` & ``ship_convenience``
     pools, execute all canonical subsamplers across strides, write compressed
@@ -349,18 +407,23 @@ def run_canonical_from_csv(
     week0_ord = start_ord - 7
 
     rows_raw: list[list[str]] = []
+    row_alias: list[str] = []
     row_county: list[str] = []
     row_wk: list[int] = []
     row_rucc_ge4: list[bool] = []
     row_comp: list[str] = []
     row_exit_prefix: list[str] = []
     row_age: list[str] = []
+    row_severity_col: list[str | None] = []
+    row_viable_col: list[int] = []
 
     cty_lat_sum: dict[str, float] = defaultdict(float)
     cty_lon_sum: dict[str, float] = defaultdict(float)
     cty_coord_n: dict[str, int] = defaultdict(int)
     seen_alias: set[str] = set()
     rng_asc = random.Random(seed + 17)
+    has_viability_col = False
+    has_severity_col = False
 
     with open_text_auto(linelist_path, "rt") as fh:
         first_line = fh.readline()
@@ -372,6 +435,11 @@ def run_canonical_from_csv(
 
         i_alias = c_idx.get("alias_pid")
         i_cty = c_idx.get(county_col)
+        if i_cty is None:
+            for alt_c in ("county_fips", "FIPS"):
+                if alt_c in c_idx:
+                    i_cty = c_idx[alt_c]
+                    break
         i_date = c_idx.get(date_field)
         if i_cty is None or i_date is None:
             raise ValueError(f"Missing required '{county_col}' or '{date_field}' in {linelist_path}")
@@ -387,15 +455,20 @@ def run_canonical_from_csv(
         i_exit = c_idx.get("exit_state")
         i_age = c_idx.get("age_group", c_idx.get("age"))
         i_tprob = c_idx.get("test_prob")
+        i_sev = c_idx.get("symptom_severity", c_idx.get("clinical_tier"))
+        i_viab = c_idx.get("specimen_viable")
+        has_viability_col = i_viab is not None
+        has_severity_col = i_sev is not None
 
         for row in csv.reader(fh, delimiter=delim):
             if len(row) <= max(i_cty, i_date):
                 continue
+            al_val = ""
             if i_alias is not None and len(row) > i_alias:
-                al = row[i_alias].strip()
-                if al in seen_alias:
+                al_val = row[i_alias].strip()
+                if al_val in seen_alias:
                     continue
-                seen_alias.add(al)
+                seen_alias.add(al_val)
 
             if synthesize_ascertainment_from_test_prob and i_tprob is not None and len(row) > i_tprob:
                 try:
@@ -414,6 +487,7 @@ def run_canonical_from_csv(
                 continue
 
             rows_raw.append(row)
+            row_alias.append(al_val)
             row_county.append(cty)
             row_wk.append(wk)
 
@@ -439,6 +513,18 @@ def run_canonical_from_csv(
             ep = row[i_exit].strip().split("_", 1)[0] if (i_exit is not None and len(row) > i_exit) else ""
             row_exit_prefix.append(ep)
             row_age.append(row[i_age].strip().lower() if (i_age is not None and len(row) > i_age) else "")
+            sev_mapped = (
+                _map_severity_label(row[i_sev])
+                if (i_sev is not None and len(row) > i_sev)
+                else None
+            )
+            row_severity_col.append(sev_mapped)
+            if i_viab is not None and len(row) > i_viab and row[i_viab].strip() != "":
+                raw_v = row[i_viab].strip().lower()
+                v_flag = 0 if raw_v in ("0", "0.0", "false", "no") else 1
+            else:
+                v_flag = 1
+            row_viable_col.append(v_flag)
 
     n_total = len(rows_raw)
     wk_counts = Counter(w for w in row_wk if w >= 0)
@@ -490,26 +576,57 @@ def run_canonical_from_csv(
             pool_cfg.convenience_p_hub - pool_cfg.convenience_p_floor
         ) * math.exp(-d_c / max(pool_cfg.convenience_decay_km, 1e-6))
 
-    # Clinical tier classification (`asymp`, `outpatient`, `inpatient`)
-    has_explicit_ih = any(ep.startswith(("I", "hM", "dM")) for ep in row_exit_prefix)
+    # Clinical tier classification (`asymp`, `outpatient`, `inpatient`).
+    # Prefers TwinSampler's explicit `symptom_severity` column when present;
+    # falls back to `exit_state` prefix parsing only on older line lists.
+    has_explicit_ih = any(ep.startswith(("I", "H", "hM", "D", "dM", "Vent")) for ep in row_exit_prefix)
     rng_tier = random.Random(seed + 7919)
     row_tier: list[str] = []
-    for ep, ag in zip(row_exit_prefix, row_age):
-        if has_explicit_ih:
-            if ep.startswith(("hM", "dM")):
+    for sev_c, ep, ag in zip(row_severity_col, row_exit_prefix, row_age):
+        if sev_c is not None:
+            row_tier.append(sev_c)
+        elif has_explicit_ih:
+            if ep.startswith(("H", "hM", "D", "dM", "Vent")):
                 row_tier.append("inpatient")
             elif ep.startswith(("A", "P")):
                 row_tier.append("asymp")
             else:
                 row_tier.append("outpatient")
         else:
-            if ep.startswith("A"):
+            if ep.startswith(("A", "P")):
                 row_tier.append("asymp")
+            elif has_severity_col:
+                row_tier.append("outpatient")
             else:
                 hp = 0.24 if ("65" in ag or "senior" in ag) else (
                      0.11 if ("50-64" in ag or "older" in ag) else (
                      0.02 if ("0-4" in ag or "5-17" in ag or "school" in ag or "preschool" in ag) else 0.055))
                 row_tier.append("inpatient" if rng_tier.random() < hp else "outpatient")
+
+    vmode = str(pool_cfg.viability_mode or "auto").strip().lower()
+    if vmode == "auto":
+        effective_vmode = "linelist" if has_viability_col else "legacy_covid"
+    elif vmode in ("linelist", "off", "legacy_covid"):
+        effective_vmode = vmode
+    else:
+        raise ValueError(
+            f"Unknown PoolConfig.viability_mode {pool_cfg.viability_mode!r}; "
+            "expected 'auto', 'linelist', 'off', or 'legacy_covid'."
+        )
+
+    if effective_vmode == "linelist":
+        row_viable: list[int] | None = row_viable_col
+    elif effective_vmode == "off":
+        row_viable = None
+    else:
+        row_viable = row_viable_col if has_viability_col else None
+
+    sim_det_aliases = _read_sim_detection_aliases(sim_detections_path)
+    ship_sim_det: list[int] | None = (
+        [1 if (al and al in sim_det_aliases) else 0 for al in row_alias]
+        if sim_det_aliases
+        else None
+    )
 
     comp_counts = Counter(c for c in row_comp if c)
     rng_s = random.Random(seed + 101)
@@ -520,22 +637,31 @@ def run_canonical_from_csv(
     for i in range(n_total):
         cty = row_county[i]
         tier = row_tier[i]
-        ms = (
-            pool_cfg.sentinel_mult_inpatient if tier == "inpatient"
-            else (pool_cfg.sentinel_mult_asymp if tier == "asymp" else pool_cfg.sentinel_mult_outpatient)
-        )
-        mc = (
-            pool_cfg.convenience_mult_inpatient if tier == "inpatient"
-            else (pool_cfg.convenience_mult_asymp if tier == "asymp" else pool_cfg.convenience_mult_outpatient)
-        )
+        if effective_vmode == "legacy_covid":
+            ms = (
+                pool_cfg.sentinel_mult_inpatient if tier == "inpatient"
+                else (pool_cfg.sentinel_mult_asymp if tier == "asymp" else pool_cfg.sentinel_mult_outpatient)
+            )
+            mc = (
+                pool_cfg.convenience_mult_inpatient if tier == "inpatient"
+                else (pool_cfg.convenience_mult_asymp if tier == "asymp" else pool_cfg.convenience_mult_outpatient)
+            )
+        else:
+            # Biological RNA/Ct viability is handled upstream by TwinSampler's
+            # `specimen_viable` column (or disabled in `off` mode); routing
+            # models only physical lab/hospital referral enrichment.
+            ms = 1.0
+            mc = pool_cfg.convenience_mult_inpatient if tier == "inpatient" else 1.0
+
         if row_comp[i] and comp_counts[row_comp[i]] >= pool_cfg.convenience_outbreak_min_cases:
             mc *= pool_cfg.convenience_mult_outbreak
 
         ps = min(0.98, cty_p_sent[cty] * ms)
         pc = min(0.98, cty_p_conv[cty] * mc)
-        if rng_s.random() < ps:
+        is_v = True if row_viable is None else (row_viable[i] == 1)
+        if rng_s.random() < ps and is_v:
             ship_sent[i] = 1
-        if rng_c.random() < pc:
+        if rng_c.random() < pc and is_v:
             ship_conv[i] = 1
 
     # Compute clinical-tier O/E diagnostics
@@ -583,7 +709,17 @@ def run_canonical_from_csv(
                 for w in range(w_lo, w_hi + 1):
                     win_idxs.extend(by_wk[w])
                 picked_all.extend(
-                    _draw_window_indices(win_idxs, row_county, ship_sent, ship_conv, strat, win_budget, rng)
+                    _draw_window_indices(
+                        win_idxs,
+                        row_county,
+                        ship_sent,
+                        ship_conv,
+                        strat,
+                        win_budget,
+                        rng,
+                        row_viable=row_viable,
+                        ship_sim_det=ship_sim_det,
+                    )
                 )
 
             recipe_id = f"{stride_i}S__{strat}"
@@ -621,7 +757,9 @@ def run_canonical_from_csv(
 
     diag = {
         "state": state_label,
+        "viability_mode": effective_vmode,
         "n_linelist_cases": n_total,
+        "n_viable_cases": sum(row_viable) if row_viable is not None else n_total,
         "n_weeks": n_weeks,
         "n_counties_total": len(county_cases),
         "sentinel_hubs": sentinel_hubs,
@@ -646,3 +784,39 @@ def run_canonical_from_csv(
                 w.writerows(strategy_summaries)
 
     return written_files, diag
+
+
+def filter_viable_linelist(
+    linelist_path: Path | str,
+    out_path: Path | str,
+    viable_col: str = "specimen_viable",
+) -> tuple[int, int]:
+    """Stream ``linelist_path`` and write only rows with ``specimen_viable == 1`` to ``out_path``.
+
+    If ``viable_col`` is absent from ``linelist_path``, every row is kept so
+    legacy line lists pass through unchanged. Returns ``(n_total, n_kept)``.
+    """
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    n_total = 0
+    n_kept = 0
+    with open_text_auto(linelist_path, "rt") as fin, open_text_auto(dst, "wt") as fout:
+        first = fin.readline()
+        if not first:
+            return 0, 0
+        delim = "\t" if first.count("\t") > first.count(",") else ","
+        header = [c.strip() for c in next(csv.reader([first], delimiter=delim))]
+        writer = csv.writer(fout, delimiter=delim)
+        writer.writerow(header)
+        i_viab = header.index(viable_col) if viable_col in header else None
+        for row in csv.reader(fin, delimiter=delim):
+            if not row:
+                continue
+            n_total += 1
+            if i_viab is not None and len(row) > i_viab:
+                raw_v = row[i_viab].strip().lower()
+                if raw_v in ("0", "0.0", "false", "no"):
+                    continue
+            writer.writerow(row)
+            n_kept += 1
+    return n_total, n_kept

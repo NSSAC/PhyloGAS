@@ -112,6 +112,16 @@ variant:
 # 3. Seed acquisition  (phylogas prep-seeds)
 # ---------------------------------------------------------------------------
 seeds:
+  # Currently configured with Virginia SARS-CoV-2 Delta seeds as a drop-in
+  # smoke-test genome overlay on ESCAPE's transmission tree. To paint an avian
+  # influenza / non-COVID pathogen instead, switch to `local_fasta`:
+  #   mode: "local_fasta"
+  #   source_fasta: "{data_dir}/goatflu/donor_seeds.fasta"
+  #   # Or stratify donor pools by ESCAPE's `<log>.chains.csv` `root_source`:
+  #   # source_fasta_by_root_source:
+  #   #   spill: "{data_dir}/goatflu/zoonotic_spill_seeds.fasta"
+  #   #   conf:  "{data_dir}/goatflu/human_travel_seeds.fasta"
+  #   sampling: "random"
   output_folder: "{data_dir}/importations/sequences"
   # Skip TLS verification when fetching the UCSC cluster TSV. The
   # clustertracker.gi.ucsc.edu certificate expired 2025-07-02; until it is

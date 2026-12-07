@@ -91,7 +91,11 @@ def _open_text(path: str | Path, mode: str = "rt"):
     return open(p, raw_mode, encoding="utf-8", newline="" if "w" in raw_mode else None)
 
 
-def alias_from_any_id(raw: str | None, lookup_map: dict[str, str] | None = None) -> str | None:
+def alias_from_any_id(
+    raw: str | None,
+    lookup_map: dict[str, str] | None = None,
+    extra_reference_ids: Iterable[str] | None = None,
+) -> str | None:
     """Normalize a tip/host identifier to canonical ``alias_pid`` (``{pid}.{tick}``).
 
     Handles:
@@ -99,19 +103,20 @@ def alias_from_any_id(raw: str | None, lookup_map: dict[str, str] | None = None)
       - Auspice / Nextstrain strain IDs (``hCoV-19/USA/VA-EHip-123.45/2021`` or
         ``USA/VA-EHip-123.45/2021``)
       - Direct ``alias_pid`` strings (``123.45``)
-      - Reference / outgroup IDs -> returns ``None``
+      - Reference / outgroup IDs (including custom ``extra_reference_ids``) -> ``None``
     """
     if not raw:
         return None
+    ref_ids = _REFERENCE_IDS if not extra_reference_ids else (_REFERENCE_IDS | {str(x).strip() for x in extra_reference_ids if x})
     s = str(raw).strip().strip("'\"")
-    if not s or s in _NO_VAL or s in _REFERENCE_IDS:
+    if not s or s in _NO_VAL or s in ref_ids:
         return None
     if lookup_map and s in lookup_map:
         mapped = lookup_map[s]
-        if mapped in _REFERENCE_IDS:
+        if mapped in ref_ids:
             return None
         s = mapped
-    if s in _REFERENCE_IDS or "Wuhan/Hu-1" in s or s.startswith("HOST_"):
+    if s in ref_ids or "Wuhan/Hu-1" in s or s.startswith("HOST_"):
         return None
     if "EHip-" in s:
         tail = s.split("EHip-", 1)[1]
@@ -383,6 +388,7 @@ def parse_newick(
     node_data: dict[str, Any] | None = None,
     lookup_map: dict[str, str] | None = None,
     genome_length: float = 29903.0,
+    extra_reference_ids: Iterable[str] | None = None,
 ) -> PhyloTree:
     """Iterative (non-recursive) Newick parser supporting optional Augur ``branch_lengths.json``."""
     s = newick_str.strip()
@@ -455,7 +461,9 @@ def parse_newick(
     for idx in range(tree.n_nodes):
         nm = tree.name[idx]
         if not tree.children[idx]:
-            tree.tip_alias[idx] = alias_from_any_id(nm, lookup_map)
+            tree.tip_alias[idx] = alias_from_any_id(
+                nm, lookup_map, extra_reference_ids=extra_reference_ids
+            )
         nd = nodes_meta.get(nm)
         if isinstance(nd, dict):
             if isinstance(nd.get("mutation_length"), (int, float)):
@@ -479,6 +487,7 @@ def parse_newick_file(
     branch_lengths_json: str | Path | None = None,
     lookup_map: dict[str, str] | None = None,
     genome_length: float = 29903.0,
+    extra_reference_ids: Iterable[str] | None = None,
 ) -> PhyloTree:
     with _open_text(newick_path, "rt") as fh:
         nwk = fh.read()
@@ -486,7 +495,13 @@ def parse_newick_file(
     if branch_lengths_json and Path(branch_lengths_json).exists():
         with _open_text(branch_lengths_json, "rt") as fh:
             nd = json.load(fh)
-    return parse_newick(nwk, node_data=nd, lookup_map=lookup_map, genome_length=genome_length)
+    return parse_newick(
+        nwk,
+        node_data=nd,
+        lookup_map=lookup_map,
+        genome_length=genome_length,
+        extra_reference_ids=extra_reference_ids,
+    )
 
 
 def export_dated_newick_for_transphylo(
@@ -496,18 +511,27 @@ def export_dated_newick_for_transphylo(
     out_meta_json: str | Path,
     lookup_map: dict[str, str] | None = None,
     min_branch_years: float = 1e-5,
+    genome_length: float = 29903.0,
+    extra_reference_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Convert ``augur refine`` output (``tree.nwk`` + ``branch_lengths.json``) into
     a strictly bifurcating, outgroup-pruned Newick tree with branch lengths in
     **decimal years**, ready for ``TransPhylo::ptreeFromPhylo``."""
-    raw_tree = parse_newick_file(newick_path, branch_lengths_json=branch_lengths_json, lookup_map=None)
+    ref_ids = _REFERENCE_IDS if not extra_reference_ids else (_REFERENCE_IDS | {str(x).strip() for x in extra_reference_ids if x})
+    raw_tree = parse_newick_file(
+        newick_path,
+        branch_lengths_json=branch_lengths_json,
+        lookup_map=None,
+        genome_length=genome_length,
+        extra_reference_ids=ref_ids,
+    )
     # Keep all non-reference leaves using their original FASTA sample names (e.g. S000001)
     keep_names: set[str] = set()
     tip_dates: list[float] = []
     for i in range(raw_tree.n_nodes):
         if not raw_tree.children[i]:
             nm = raw_tree.name[i]
-            if nm and nm not in _REFERENCE_IDS and "Wuhan/Hu-1" not in nm:
+            if nm and nm not in ref_ids and "Wuhan/Hu-1" not in nm:
                 raw_tree.tip_alias[i] = nm
                 keep_names.add(nm)
                 if raw_tree.num_date[i] is not None:

@@ -178,3 +178,34 @@ ascertainment_parameters:
 # [13]: Gao, Z., Xu, Y., Sun, C., Wang, X., Guo, Y., Qiu, S., & Ma, K. (2021). Ratio of asymptomatic COVID-19 cases among ascertained SARS-CoV-2 infections in different regions and population groups in 2020: a systematic review and meta-analysis. Journal of Medical Virology, 93(10), 5751-5762. https://www.researchgate.net/publication/356253046_Ratio_of_asymptomatic_COVID-19_cases_among_ascertained_SARS-CoV-2_infections_in_different_regions_and_population_groups_in_2020_a_systematic_review_and_meta-analysis_including_130123_infections_from_2
 # [14]: Oran, D. P., & Topol, E. J. (2021). The proportion of SARS-CoV-2 infections that are asymptomatic: A systematic review. PNAS, 118(34), e2109229118. https://www.pnas.org/doi/10.1073/pnas.2109229118
 # [15]: Liu, T., Zhang, J., Wang, J., Yang, Y., Ma, H., Li, Z.,... & Zhang, Z. (2021). The Estimation of the Prevalence of Asymptomatic COVID-19. Frontiers in Medicine, 8, 591372. https://www.frontiersin.org/journals/medicine/articles/10.3389/fmed.2021.591372/full
+
+# --- Specimen Sequencing Viability (TwinSampler >= 0.1.1) ---
+# Separates *who gets reported to the epidemiologic line list* (above) from
+# *which reported cases yield a sequence-viable physical specimen* (`Ct < 30` /
+# intact RNA vs. rapid antigen or late-cleared swabs). Every ascertained case
+# remains in `linelist.csv.xz` for epidemiologic denominators (Horvitz-Thompson,
+# CaseProp, KL), while `viability_prob` and binary `specimen_viable` (`0`/`1`)
+# mark candidate swabs eligible for sequencing.
+#
+# Modes:
+#   uniform        (default) constant probability (1.0 = all reported cases viable)
+#   severity_table per-severity pass probabilities (`asymptomatic`, `mild`, `severe`)
+#   delay_kinetics viral shedding trajectory over `tick - exposure_tick`
+specimen_viability:
+  mode: "uniform"
+  probability: 1.0
+  # Example SARS-CoV-2 Ct < 30 severity table (late-hospitalization Ct drop-off):
+  # mode: "severity_table"
+  # probabilities:
+  #   asymptomatic: 0.50
+  #   mild: 1.00
+  #   severe: 0.45
+  #
+  # Example collection-delay viral shedding kinetics:
+  # mode: "delay_kinetics"
+  # early_prob: 0.60
+  # peak_prob: 0.95
+  # peak_start_days: 1.0
+  # peak_end_days: 6.0
+  # half_life_days: 4.0
+  # floor_prob: 0.05

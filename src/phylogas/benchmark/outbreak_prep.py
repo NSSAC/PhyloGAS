@@ -22,10 +22,61 @@ import random
 import shutil
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import reconstruction as recon
+
+DEFAULT_SARSCOV2_ROOT_ID = "Wuhan/Hu-1/2019"
+DEFAULT_SARSCOV2_ROOT_DATE = "2019-12-26"
+DEFAULT_SARSCOV2_GENOME_LENGTH = 29903
+DEFAULT_SARSCOV2_CLOCK_YR = 6.84e-4
+DEFAULT_SARSCOV2_GI_MEAN_DAYS = 4.673
+DEFAULT_SARSCOV2_GI_SD_DAYS = 1.48
+DEFAULT_SARSCOV2_SOJOURN_MEAN_DAYS = 3.975
+DEFAULT_SARSCOV2_SOJOURN_SD_DAYS = 0.65
+
+
+@dataclass(frozen=True)
+class OutbreakPathogenConfig:
+    """Pathogen-agnostic parameters for focal outbreak preparation and TreeTime rooting.
+
+    Any ``None`` field is auto-derived from ``reference_fasta`` (``root_id``,
+    ``genome_length``) and Stage 05's ``clock_estimates.csv`` /
+    ``sequence_divergence.csv`` (``clock_rate_yr``, ``gi_mean_days``,
+    ``gi_sd_days``), falling back to SARS-CoV-2 defaults only when neither a
+    configured override nor an empirical Stage 05 table is present.
+    """
+
+    root_id: str | None = None
+    root_date: str | None = None
+    genome_length: int | None = None
+    clock_rate_yr: float | None = None
+    fix_augur_clock: bool = False
+    gi_mean_days: float | None = None
+    gi_sd_days: float | None = None
+    sojourn_mean_days: float = DEFAULT_SARSCOV2_SOJOURN_MEAN_DAYS
+    sojourn_sd_days: float = DEFAULT_SARSCOV2_SOJOURN_SD_DAYS
+
+
+def _read_reference_fasta_info(reference_fasta: str | Path) -> tuple[str, str]:
+    """Return ``(first_header_id, sequence_upper)`` from ``reference_fasta``."""
+    ref_id = ""
+    seq_lines: list[str] = []
+    with recon._open_text(reference_fasta, "rt") as fh:
+        for raw in fh:
+            ln = raw.strip()
+            if not ln:
+                continue
+            if ln.startswith(">"):
+                if not ref_id:
+                    ref_id = ln[1:].strip().split()[0]
+                else:
+                    break
+            elif ref_id or not seq_lines:
+                seq_lines.append(ln)
+    return (ref_id or DEFAULT_SARSCOV2_ROOT_ID), "".join(seq_lines).upper()
 
 
 def _read_linelist_dates(linelist_path: str | Path | None) -> dict[str, _dt.date]:
@@ -57,7 +108,7 @@ def _read_linelist_dates(linelist_path: str | Path | None) -> dict[str, _dt.date
     return out
 
 
-def _read_clock_truth(bench_dir: Path) -> float:
+def _read_clock_truth(bench_dir: Path, fallback: float = DEFAULT_SARSCOV2_CLOCK_YR) -> float:
     """Read ``mu_truth`` (or ``mu_lineage``) in subs/site/year from ``clock_estimates.csv``."""
     clk_csv = bench_dir / "clock_estimates.csv"
     if clk_csv.exists():
@@ -78,10 +129,16 @@ def _read_clock_truth(bench_dir: Path) -> float:
                         pass
             if best is not None:
                 return best
-    return 6.84e-4
+    return float(fallback)
 
 
-def _read_gi_mean(bench_dir: Path) -> float:
+def _read_gi_stats(
+    bench_dir: Path,
+    fallback_mean: float = DEFAULT_SARSCOV2_GI_MEAN_DAYS,
+    fallback_sd: float = DEFAULT_SARSCOV2_GI_SD_DAYS,
+) -> tuple[float, float, bool]:
+    """Read realized ``(gi_mean_days, gi_sd_from_iqr_or_fallback, had_empirical_iqr)``
+    from ``sequence_divergence.csv``."""
     seq_csv = bench_dir / "sequence_divergence.csv"
     if seq_csv.exists():
         with open(seq_csv, "r", encoding="utf-8") as fh:
@@ -89,10 +146,24 @@ def _read_gi_mean(bench_dir: Path) -> float:
                 v = r.get("gi_mean_days")
                 if v:
                     try:
-                        return float(v)
+                        mean_d = float(v)
                     except ValueError:
-                        pass
-    return 4.673
+                        continue
+                    q25 = r.get("gi_q25_days")
+                    q75 = r.get("gi_q75_days")
+                    if q25 and q75:
+                        try:
+                            iqr = float(q75) - float(q25)
+                            if iqr > 0.0:
+                                return mean_d, round(max(0.25, iqr / 1.34898), 4), True
+                        except ValueError:
+                            pass
+                    return mean_d, float(fallback_sd), False
+    return float(fallback_mean), float(fallback_sd), False
+
+
+def _read_gi_mean(bench_dir: Path) -> float:
+    return _read_gi_stats(bench_dir)[0]
 
 
 def select_focal_outbreak_windows(
@@ -356,20 +427,40 @@ def prepare_state_outbreaks(
     sampling_rates: Iterable[float] = (0.25, 0.50),
     max_cluster_snps: int = 3,
     seed: int = 2026,
+    pathogen_cfg: OutbreakPathogenConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Extract all focal outbreak datasets for ``state`` in a **single streaming
     pass** over ``painted_fasta``."""
     out_root = Path(outdir)
     out_root.mkdir(parents=True, exist_ok=True)
     bdir = Path(bench_dir) if bench_dir else Path(infections_path).parent
+    pcfg = pathogen_cfg or OutbreakPathogenConfig()
 
-    mu_truth_yr = _read_clock_truth(bdir)
-    gi_mean = _read_gi_mean(bdir)
-    # Moment-matched Gamma GI (mean = gi_mean, sd ~ 1.48d) & sojourn (mean = 3.975d, sd = 0.65d)
-    gi_sd = 1.48
-    a_g = round((gi_mean / gi_sd) ** 2, 4)
-    lambda_g = round(gi_mean / (gi_sd ** 2), 4)
-    soj_mean, soj_sd = 3.975, 0.65
+    # Read reference genome once to derive pathogen root_id and genome_length
+    parsed_ref_id, ref_seq = _read_reference_fasta_info(reference_fasta)
+    root_id = pcfg.root_id or parsed_ref_id or DEFAULT_SARSCOV2_ROOT_ID
+    genome_len = int(pcfg.genome_length or len(ref_seq) or DEFAULT_SARSCOV2_GENOME_LENGTH)
+
+    mu_truth_yr = (
+        float(pcfg.clock_rate_yr)
+        if pcfg.clock_rate_yr is not None
+        else _read_clock_truth(bdir)
+    )
+    emp_gi_mean, emp_gi_sd, had_emp_iqr = _read_gi_stats(bdir)
+    gi_mean = float(pcfg.gi_mean_days) if pcfg.gi_mean_days is not None else emp_gi_mean
+    if pcfg.gi_sd_days is not None:
+        gi_sd = float(pcfg.gi_sd_days)
+    elif root_id != DEFAULT_SARSCOV2_ROOT_ID and had_emp_iqr:
+        # For non-SARS-CoV-2 pathogens without an explicit gi_sd_days override,
+        # prefer the ABM's empirical IQR-derived SD over the COVID 1.48d constant.
+        gi_sd = emp_gi_sd
+    else:
+        gi_sd = DEFAULT_SARSCOV2_GI_SD_DAYS
+
+    a_g = round((gi_mean / max(gi_sd, 1e-6)) ** 2, 4)
+    lambda_g = round(gi_mean / (max(gi_sd, 1e-6) ** 2), 4)
+    soj_mean = float(pcfg.sojourn_mean_days)
+    soj_sd = max(1e-6, float(pcfg.sojourn_sd_days))
     a_s = round((soj_mean / soj_sd) ** 2, 4)
     lambda_s = round(soj_mean / (soj_sd ** 2), 4)
 
@@ -408,12 +499,6 @@ def prepare_state_outbreaks(
         if cur_al is not None:
             seqs_by_alias[cur_al] = "".join(buf).upper()
     print(f"[{state}] Loaded {len(seqs_by_alias):,}/{len(needed_aliases):,} painted genomes.")
-
-    # Read Wuhan reference for augur rooting
-    ref_seq = ""
-    with recon._open_text(reference_fasta, "rt") as fh:
-        lines = [ln.strip() for ln in fh if not ln.startswith(">")]
-        ref_seq = "".join(lines).upper()
 
     manifests: list[dict[str, Any]] = []
     rates = list(sampling_rates)
@@ -466,8 +551,8 @@ def prepare_state_outbreaks(
             lookup_rows: list[dict[str, str]] = []
             with open(in_dir / "aligned.fasta", "w", encoding="utf-8") as fa_jun, \
                  open(aug_dir / "sequences.fasta", "w", encoding="utf-8") as fa_aug:
-                # Inject Wuhan reference first into augur_stage/sequences.fasta ONLY
-                fa_aug.write(">Wuhan/Hu-1/2019\n")
+                # Inject reference sequence first into augur_stage/sequences.fasta ONLY
+                fa_aug.write(f">{root_id}\n")
                 for k in range(0, len(ref_seq), 80):
                     fa_aug.write(ref_seq[k : k + 80] + "\n")
 
@@ -506,11 +591,20 @@ def prepare_state_outbreaks(
                 w_dict.writeheader()
                 w_dict.writerows(lookup_rows)
 
-            # Write `augur_stage/metadata.tsv` (with Wuhan reference)
+            # Resolve anchor root_date for augur refine metadata
+            if pcfg.root_date:
+                resolved_root_date = str(pcfg.root_date)
+            elif root_id == DEFAULT_SARSCOV2_ROOT_ID:
+                resolved_root_date = DEFAULT_SARSCOV2_ROOT_DATE
+            else:
+                earliest_tip = min(coll_date_of[al] for al in isolated)
+                resolved_root_date = (earliest_tip - _dt.timedelta(days=30)).isoformat()
+
+            # Write `augur_stage/metadata.tsv` (with reference outgroup row)
             with open(aug_dir / "metadata.tsv", "w", newline="", encoding="utf-8") as fh:
                 w_tsv = csv.writer(fh, delimiter="\t")
                 w_tsv.writerow(["strain", "date", "county_fips"])
-                w_tsv.writerow(["Wuhan/Hu-1/2019", "2019-12-26", "00000"])
+                w_tsv.writerow([root_id, resolved_root_date, "00000"])
                 for r in lookup_rows:
                     w_tsv.writerow([r["sample"], r["date"], r["county_fips"]])
 
@@ -540,9 +634,14 @@ def prepare_state_outbreaks(
                 "n_true_direct_pairs_in_sample": n_direct_true,
                 "n_compatible_local_intros": n_local_roots_compat,
                 "n_distinct_statewide_comps": len({r["component_id"] for r in lookup_rows}),
+                "root_id": root_id,
+                "root_date": resolved_root_date,
+                "genome_length": genome_len,
+                "fix_augur_clock": bool(pcfg.fix_augur_clock),
                 "mu_truth_yr": mu_truth_yr,
                 "init_mu_day": round(mu_truth_yr / 365.25, 10),
                 "gi_mean_days": gi_mean,
+                "gi_sd_days": gi_sd,
                 "a_g": a_g,
                 "lambda_g": lambda_g,
                 "a_s": a_s,
@@ -575,6 +674,15 @@ def run_nextstrain_on_outbreak(
     from .. import nextstrain_runtime as _runtime
 
     rdir = Path(run_dir).resolve()
+    manifest_p = rdir / "outbreak_manifest.json"
+    manifest_cfg: dict[str, Any] = (
+        json.loads(manifest_p.read_text(encoding="utf-8")) if manifest_p.exists() else {}
+    )
+    root_id = str(manifest_cfg.get("root_id") or DEFAULT_SARSCOV2_ROOT_ID)
+    genome_len = float(manifest_cfg.get("genome_length") or DEFAULT_SARSCOV2_GENOME_LENGTH)
+    fix_clock = bool(manifest_cfg.get("fix_augur_clock", False))
+    mu_truth_yr = manifest_cfg.get("mu_truth_yr")
+
     tt_dir = rdir / "treetime"
     tt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -631,13 +739,15 @@ def run_nextstrain_on_outbreak(
         "--output-tree", p_ref,
         "--output-node-data", p_node,
         "--timetree",
-        "--root", "Wuhan/Hu-1/2019",
+        "--root", root_id,
         "--coalescent", "opt",
         "--date-inference", "marginal",
         "--divergence-unit", "mutations",
         "--date-confidence",
         "--no-covariance",
     ]
+    if fix_clock and isinstance(mu_truth_yr, (int, float)) and float(mu_truth_yr) > 0.0:
+        refine_args += ["--clock-rate", str(float(mu_truth_yr))]
     proc2, src2 = _runtime.run("augur", refine_args, ncov_dir=ncov_path, cwd=run_cwd)
     if proc2 is None or proc2.returncode != 0 or not host_node.exists():
         err = ((proc2.stderr or proc2.stdout) if proc2 else src2) or "augur refine failed"
@@ -655,6 +765,8 @@ def run_nextstrain_on_outbreak(
         tt_dir / "branch_lengths.json",
         tt_dir / "dated_tree_years.nwk",
         tt_dir / "dated_tree_meta.json",
+        genome_length=genome_len,
+        extra_reference_ids=(root_id,),
     )
     meta["runtime_secs"] = round(elapsed, 2)
     (tt_dir / "dated_tree_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -666,6 +778,13 @@ def refresh_dated_tree_from_existing_treetime(run_dir: str | Path) -> dict[str, 
     already-completed ``treetime/{tree.nwk,branch_lengths.json}`` pair in <0.1s
     without re-running ``augur tree`` or ``augur refine``."""
     rdir = Path(run_dir).resolve()
+    manifest_p = rdir / "outbreak_manifest.json"
+    manifest_cfg: dict[str, Any] = (
+        json.loads(manifest_p.read_text(encoding="utf-8")) if manifest_p.exists() else {}
+    )
+    root_id = str(manifest_cfg.get("root_id") or DEFAULT_SARSCOV2_ROOT_ID)
+    genome_len = float(manifest_cfg.get("genome_length") or DEFAULT_SARSCOV2_GENOME_LENGTH)
+
     tt_dir = rdir / "treetime"
     t_nwk = tt_dir / "tree.nwk"
     b_json = tt_dir / "branch_lengths.json"
@@ -679,7 +798,12 @@ def refresh_dated_tree_from_existing_treetime(run_dir: str | Path) -> dict[str, 
         except Exception:
             pass
     meta = recon.export_dated_newick_for_transphylo(
-        t_nwk, b_json, tt_dir / "dated_tree_years.nwk", meta_p
+        t_nwk,
+        b_json,
+        tt_dir / "dated_tree_years.nwk",
+        meta_p,
+        genome_length=genome_len,
+        extra_reference_ids=(root_id,),
     )
     if old_rt is not None:
         meta["runtime_secs"] = old_rt
@@ -748,11 +872,15 @@ def score_outbreak_directory(
 
     # 2. Nextstrain (IQ-TREE 2 + TreeTime)
     tt_dir = rdir / "treetime"
+    manifest_root_id = str(manifest.get("root_id") or DEFAULT_SARSCOV2_ROOT_ID)
+    manifest_genome_len = float(manifest.get("genome_length") or DEFAULT_SARSCOV2_GENOME_LENGTH)
     if (tt_dir / "tree.nwk").exists() and (tt_dir / "branch_lengths.json").exists():
         ns_tree = recon.parse_newick_file(
             tt_dir / "tree.nwk",
             branch_lengths_json=tt_dir / "branch_lengths.json",
             lookup_map=id_map,
+            genome_length=manifest_genome_len,
+            extra_reference_ids=(manifest_root_id,),
         )
         tt_meta = {}
         if (tt_dir / "dated_tree_meta.json").exists():
