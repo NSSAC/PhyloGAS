@@ -36,9 +36,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Columnar IO. Strongly recommended: the EpiHiper transmission log is ~91M rows
-# and pyarrow cuts the read from minutes to seconds.
+# Columnar IO & Parquet ingestion. Strongly recommended for EpiHiper (~91M-row
+# transmission logs) and required for ESCAPE (`tree.parquet` ingestion).
 fast = ["pyarrow>=10.0"]
+escape = ["pyarrow>=10.0"]
 # Workflow orchestration for `phylogas run`.
 pipeline = ["snakemake>=7.0"]
 # Random access into BGZF/gzip FASTA, used by the non-streaming subset tool.

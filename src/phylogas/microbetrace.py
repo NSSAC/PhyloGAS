@@ -13,10 +13,10 @@ subsets from a PhyloGAS run and emits four files per bundle:
 
 2. ``<prefix>_nodes.csv``
    Node metadata table keyed on ``id`` carrying epidemiological fields
-   (``collection_date``, ``exposure_date``, ``county``, ``county_fips``,
-   ``latitude``, ``longitude``, ``rucc_code``, ``urbanicity``, ``age_group``,
-   ``sex``, ``race``, ``smh_race``, ``ses_category``) alongside ground-truth
-   phylodynamic fields (``variant_benchmark``, ``true_component_id``,
+   (``exposure_date``, ``collection_date``, ``latitude``, ``longitude``,
+   ``county_state``, ``county_fips``, ``rucc_code``, ``urbanicity``,
+   ``age_group``, ``sex``, ``race``, ``smh_race``, ``ses_category``) alongside
+   ground-truth phylodynamic fields (``variant_benchmark``, ``true_component_id``,
    ``true_component_size``, ``subset_component_size``,
    ``sampled_in_surveillance``, ``true_infector_id``,
    ``nearest_subset_ancestor_id``, ``hops_to_subset_ancestor``,
@@ -1391,18 +1391,18 @@ def export_microbetrace_bundle(
             "strain": strain,
             "alias_pid": al,
             "sim_pid": (row.get("sim_pid") or row.get("pid") or al.split(".")[0]).strip(),
-            "collection_date": (row.get("date") or row.get("collection_date") or "").strip(),
             "exposure_date": (row.get("exposure_date") or "").strip(),
             "exposure_tick": (row.get("exposure_tick") or str(tick_of.get(al, ""))).strip(),
+            "collection_date": (row.get("date") or row.get("collection_date") or "").strip(),
+            "latitude": lat,
+            "longitude": lon,
             "division": (row.get("division") or "").strip(),
-            "county": (row.get("county") or "").strip(),
+            "county_state": (row.get("county") or row.get("county_state") or "").strip(),
             "county_fips": fips,
             "census_tract": (row.get("admin3") or row.get("census_tract") or "").strip(),
             "household_id": (row.get("hid") or row.get("household_id") or "").strip(),
             "residence_location_id": (row.get("rlid") or row.get("residence_location_id") or "").strip(),
             "occupation_socp": (row.get("occupation_socp") or "").strip(),
-            "latitude": lat,
-            "longitude": lon,
             "rucc_code": rucc_raw,
             "urbanicity": _urbanicity_label(rucc_raw),
             "age_group": (row.get("age_group") or "").strip(),
