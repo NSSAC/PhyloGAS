@@ -173,6 +173,96 @@ def unroll_schedule(schedule: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+#: Default label when the simulation says nothing about a component.
+UNLABELLED = "background"
+
+#: Where a simulation's own chain label is looked for, in preference order.
+#: ESCAPE's `extract_tree` writes `root_source` (spill | conf); `root_pid`
+#: identifies the chain itself and is the fallback when the categorical label
+#: is absent, which it is for any model without a zoonotic/point-source split.
+SIM_LABEL_COLUMNS = ("root_source", "root_pid")
+
+
+def assign_from_simulation(
+    events: pd.DataFrame,
+    labels: pd.DataFrame,
+    column: str = VARIANT_COLUMN,
+    label_column: str | None = None,
+) -> pd.DataFrame:
+    """Label components from the simulation's own chain attribution.
+
+    The default path (`assign_variants`) matches components against a
+    real-world importation schedule, which is what makes prevalence a
+    *benchmark*: the truth comes from outside the simulation. This is the
+    alternative, for a platform that already states which chain -- and which
+    kind of introduction -- every infection descends from.
+
+    It is deliberately not the default. Taking the label from the simulation
+    means the prevalence benchmark no longer scores recovery of an external
+    truth, and not every simulation emits such a label at all, so a config
+    that relies on one is less portable.
+
+    Components are labelled by majority vote over their members rather than by
+    taking any single infection's value. The two agree whenever TwinSampler's
+    components and the simulation's chains are the same partition; the vote is
+    what makes a disagreement visible (and reported) instead of arbitrary.
+    """
+    summary = summarize_components(events)        # validates component_id
+    if "alias_pid" not in events.columns:
+        sys.exit("  Error: no 'alias_pid' column in the events file; it is the "
+                 "join key to the simulation's chain labels.")
+    if "alias_pid" not in labels.columns:
+        sys.exit("  Error: the chain-label file has no 'alias_pid' column.")
+
+    if label_column is None:
+        label_column = next((c for c in SIM_LABEL_COLUMNS if c in labels.columns), None)
+    if label_column is None:
+        sys.exit(
+            "  Error: the chain-label file carries none of "
+            f"{', '.join(SIM_LABEL_COLUMNS)}, so the simulation states no chain "
+            "label to assign from.\n"
+            "         Not every simulation emits one. Use the schedule-based "
+            "assignment instead (benchmark.variant_source: schedule).")
+    if label_column not in labels.columns:
+        sys.exit(f"  Error: the chain-label file has no '{label_column}' column "
+                 f"(it has: {', '.join(labels.columns)}).")
+    print(f"  labelling components from '{label_column}'")
+
+    keyed = labels[["alias_pid", label_column]].astype({"alias_pid": str})
+    paired = (events[["component_id", "alias_pid"]]
+              .astype({"alias_pid": str})
+              .merge(keyed, on="alias_pid", how="inner"))
+    if paired.empty:
+        sys.exit("  Error: no event's alias_pid matched the chain-label file. "
+                 "Is it the sidecar from this run's `phylogas ingest-abm`?")
+    matched = len(paired) / len(events)
+    print(f"  {len(paired):,} of {len(events):,} events matched a chain label "
+          f"({matched:.1%})")
+
+    votes = (paired.groupby(["component_id", label_column])
+             .size().reset_index(name="n")
+             .sort_values(["component_id", "n"], ascending=[True, False]))
+    winners = votes.drop_duplicates("component_id")
+    mapping = dict(zip(winners["component_id"], winners[label_column].astype(str)))
+
+    split = votes.groupby("component_id").size()
+    mixed = int((split > 1).sum())
+    if mixed:
+        print(f"  NOTE: {mixed:,} of {len(mapping):,} components span more than "
+              f"one {label_column} value; each takes its majority. TwinSampler's "
+              f"components and the simulation's chains are not the same "
+              f"partition for those.")
+
+    out = events.copy()
+    out[column] = out["component_id"].map(mapping).fillna(UNLABELLED)
+    counts = out[column].value_counts()
+    print(f"  assigned {len(mapping):,} of {len(summary):,} components; "
+          f"event counts:")
+    for v, n in counts.head(12).items():
+        print(f"    {str(v):22s} {n:>10,}")
+    return out
+
+
 def assign_variants(
     events: pd.DataFrame,
     schedule: pd.DataFrame,

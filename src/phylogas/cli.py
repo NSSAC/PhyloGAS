@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from . import abm as _abm
 
 _PKG = Path(__file__).resolve().parent
 # <repo>/src/phylogas -> <repo>, so bundled data/ can be found when the
@@ -134,7 +135,11 @@ def cmd_paint(args) -> int:
         ("--align_fasta", align_fasta),
         ("--seed_fasta", seed_fasta),
         ("--seed_manifest", seed_manifest),
-        ("--input_graph_csv", pick("epihiper.output_csv", args.input_graph_csv)),
+        # Whatever platform produced it, the painter reads one EpiHiper-format
+        # transmission log. For a platform that needs ingesting this is the
+        # derived file, written by `phylogas ingest-abm` (rule ingest_abm).
+        ("--input_graph_csv", args.input_graph_csv
+         or (_abm.transmission_log(cfg) if cfg is not None else None) or None),
         ("--output_prefix", pick(gp + "output_prefix", args.output_prefix)),
         ("--start_date", pick(gp + "start_date", args.start_date)),
         ("--start_tick", pick(gp + "start_tick", args.start_tick)),
@@ -894,7 +899,31 @@ def cmd_validate_config(args) -> int:
         ("genetic_painter.entropy_thresholds", "entropy thresholds"),
         ("genetic_painter.probability_matrix", "probability matrix"),
         ("genetic_painter.reference_fasta", "reference FASTA"),
-        ("epihiper.output_csv", "EpiHiper transmission log"),
+    ]
+    # What counts as the ABM input depends on the platform: EpiHiper's log IS
+    # its output, while a platform that needs ingesting has its own output as
+    # the input and the log as a derived artefact.
+    #
+    # Reported rather than raised: this command exists to tell the user what is
+    # wrong with their config, so an unsupported abm.type is a finding, not a
+    # traceback. Config.load only validates the key when it has to resolve the
+    # calendar from it, so this is the first check for many configs.
+    try:
+        _platform = _abm.platform(cfg)
+    except _abm.AbmError as exc:
+        sys.exit(f"ERROR: {exc}")
+    if _abm.needs_ingest(cfg):
+        checks.append(("escape.run_dir", f"{_platform} run directory"))
+        fixes[f"{_platform} run directory"] = (
+            f"point escape.run_dir at the {_platform} run directory "
+            f"(the one holding tree.parquet)")
+        _log_label = f"{_platform} transmission log (derived)"
+        checks.append((None, _log_label, _abm.transmission_log(cfg)))
+        built.add(_log_label)
+        fixes[_log_label] = f"phylogas ingest-abm{cfg_flag}"
+    else:
+        checks.append(("epihiper.output_csv", "EpiHiper transmission log"))
+    checks += [
         ("population.demographics_file", "demographics (derived)"),
         ("population.fips_file", "county FIPS lookup"),
     ]
@@ -921,8 +950,12 @@ def cmd_validate_config(args) -> int:
         else:
             print(f"  [MISS] {label:32s} {shown}")
             missing.append(label)
-    for key, label in checks:
-        raw = cfg.get(key, default=None)
+    for entry in checks:
+        # A third element is an already-resolved path, for an artefact whose
+        # location is computed rather than read from one config key (the
+        # derived transmission log).
+        key, label = entry[0], entry[1]
+        raw = entry[2] if len(entry) > 2 else cfg.get(key, default=None)
         if raw is None:
             print(f"  [ -- ] {label:32s} (not configured)")
             continue
@@ -2378,6 +2411,31 @@ def _refine_unconstrained(build: Path, args, clk):
     return res
 
 
+def cmd_ingest_abm(args) -> int:
+    """Stage 0b: normalise a simulation platform's output into a transmission log.
+
+    A no-op for EpiHiper, whose output already *is* the log. For every other
+    platform this writes the EpiHiper-format CSV that the painter and
+    TwinSampler read, so neither of them needs to know which simulator ran.
+    """
+    cfg = _load_config(args)
+    try:
+        if not _abm.needs_ingest(cfg) and not args.force:
+            log = _abm.transmission_log(cfg)
+            print(f"abm.type is '{_abm.platform(cfg)}', whose output is already a "
+                  f"transmission log.\n  nothing to do: {log}")
+            return 0
+        stats = _abm.ingest(
+            cfg,
+            out_path=args.out,
+            emit_detections=(True if args.sim_detections else None),
+            variant_token=args.variant_token,
+        )
+    except _abm.AbmError as exc:
+        sys.exit(f"ERROR: {exc}")
+    return 0 if stats else 1
+
+
 def cmd_assign_variants(args) -> int:
     """Attach benchmark variant labels to transmission components.
 
@@ -2387,7 +2445,8 @@ def cmd_assign_variants(args) -> int:
     """
     import pandas as pd
 
-    from .benchmark.variants import assign_variants, VARIANT_COLUMN
+    from .benchmark.variants import (assign_from_simulation, assign_variants,
+                                     VARIANT_COLUMN)
 
     print(f"Events   : {args.allevents}")
     events = pd.read_csv(args.allevents, dtype={"alias_pid": str, "alias_contact": str,
@@ -2395,10 +2454,21 @@ def cmd_assign_variants(args) -> int:
     events.columns = [c.strip() for c in events.columns]
     print(f"  {len(events):,} rows")
 
-    print(f"Schedule : {args.schedule}")
-    schedule = pd.read_csv(args.schedule)
-
-    out = assign_variants(events, schedule, mode=args.mode, column=args.column)
+    if args.sim_labels:
+        # The simulation's own chain attribution, rather than a match against a
+        # real importation schedule. Opt-in: see assign_from_simulation.
+        print(f"Chains   : {args.sim_labels}  (simulation-derived labels)")
+        labels = pd.read_csv(args.sim_labels, dtype={"alias_pid": str})
+        labels.columns = [c.strip() for c in labels.columns]
+        out = assign_from_simulation(events, labels, column=args.column,
+                                     label_column=args.sim_label_column)
+    else:
+        if not args.schedule:
+            sys.exit("ERROR: give --schedule (the importation schedule) or "
+                     "--sim-labels (the simulation's own chain labels).")
+        print(f"Schedule : {args.schedule}")
+        schedule = pd.read_csv(args.schedule)
+        out = assign_variants(events, schedule, mode=args.mode, column=args.column)
 
     dest = Path(args.out)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2507,8 +2577,11 @@ _STAGES = [
      "phylogas train --config {config}"),
     ("seeds",    "Seed sequences",        None,
      "phylogas prep-seeds --config {config} --seed-mode"),
-    ("abm",      "EpiHiper output",       "epihiper.output_csv",
-     "phylogas fetch-data --config {config} --states {state} --with-simulations"),
+    # cfgkey is None because which path matters depends on abm.type: EpiHiper's
+    # own output is the transmission log, while a platform that needs ingesting
+    # is waiting on the derived one. _resolve_stage picks.
+    ("abm",      "ABM output",            None,
+     "{abm_next}"),
     ("painted",  "Painted genomes",       None,
      "phylogas paint --config {config}"),
 ]
@@ -2527,6 +2600,22 @@ def _resolve_stage(key, cfgkey, cfg):
             return None, None, None          # not configured
         return (cfg.resolve_variant(raw),
                 Path(str(raw)).expanduser(), None)
+
+    if key == "abm":
+        # The painter and TwinSampler both read the transmission log, so that
+        # is the artefact the pipeline is actually waiting on. For EpiHiper it
+        # is the configured output; for a platform that needs ingesting it is
+        # derived, and missing it means `ingest-abm` has not run yet.
+        raw = _abm.transmission_log(cfg)
+        if not raw:
+            return None, None, None
+        note = None
+        if _abm.needs_ingest(cfg):
+            src = Path(_abm.source(cfg))
+            note = (f"derived from {_abm.platform(cfg)} run {src}"
+                    if src.exists() else
+                    f"{_abm.platform(cfg)} run NOT found: {src}")
+        return cfg.resolve_variant(raw), Path(str(raw)).expanduser(), note
 
     if key == "training":
         found, target = _training_fasta_path(cfg)
@@ -2674,8 +2763,17 @@ def cmd_status(args) -> int:
     state = cfg.get("population.state", default="va")
     print(f"  [okay] Configuration            {cfg_path}")
 
+    # How to produce the ABM's transmission log depends on the platform:
+    # EpiHiper's is downloaded, ESCAPE's is ingested from a run it already has.
+    abm_next = (f"phylogas ingest-abm --config {cfg_path}"
+                if _abm.needs_ingest(cfg) else
+                f"phylogas fetch-data --config {cfg_path} --states {state} "
+                f"--with-simulations")
+
     missing = []   # (label, command) in dependency order
     for key, label, cfgkey, nxt in _STAGES[1:]:
+        if key == "abm":
+            label = f"{_abm.platform(cfg)} output"
         path, shown, note = _resolve_stage(key, cfgkey, cfg)
 
         if path is None and shown is None:
@@ -2691,7 +2789,8 @@ def cmd_status(args) -> int:
             print(f"  [MISS] {label:28s} {shown}")
             if note:
                 print(f"         {note}")
-            missing.append((label, nxt.format(state=state, config=cfg_path)))
+            missing.append((label, nxt.format(state=state, config=cfg_path,
+                                              abm_next=abm_next)))
 
     _report_twinsampler()
 
@@ -3193,12 +3292,41 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(func=cmd_benchmark)
 
     # -- assign-variants ---------------------------------------------------
+    # -- ingest-abm -------------------------------------------------------
+    sp = sub.add_parser("ingest-abm",
+                        help="Stage 0b: normalise an ABM's output into a "
+                             "transmission log")
+    sp.add_argument("--config", "-c", default="config.yaml")
+    sp.add_argument("--out", default=None,
+                    help="Destination log; default is abm.transmission_log")
+    sp.add_argument("--sim-detections", dest="sim_detections",
+                    action="store_true", default=False,
+                    help="Include the simulation's OWN detections in the log. "
+                         "Off by default: TwinSampler is the pipeline's "
+                         "ascertainment model, and including them stacks two "
+                         "lenses. Overrides escape.sim_detections.")
+    sp.add_argument("--variant-token", dest="variant_token", default=None,
+                    help="Digit used in synthesised state names (default 2, "
+                         "matching genetic_painter.painted_prefix 'E2')")
+    sp.add_argument("--force", action="store_true", default=False,
+                    help="Run even when abm.type needs no ingestion")
+    sp.set_defaults(func=cmd_ingest_abm)
+
     sp = sub.add_parser("assign-variants",
                         help="Attach benchmark variant labels to transmission components")
     sp.add_argument("--allevents", required=True,
                     help="TwinSampler all-events file (must carry component_id)")
-    sp.add_argument("--schedule", required=True,
+    sp.add_argument("--schedule", default=None,
                     help="Importation schedule: tick,date,variant,clusters,sample_count")
+    sp.add_argument("--sim-labels", dest="sim_labels", default=None,
+                    help="Label components from the SIMULATION's own chain "
+                         "attribution instead of matching a schedule. Takes the "
+                         "chains sidecar from `phylogas ingest-abm`. Not every "
+                         "simulation emits such a label; the schedule match is "
+                         "the default because its truth is external.")
+    sp.add_argument("--sim-label-column", dest="sim_label_column", default=None,
+                    help="Column in --sim-labels to use (default: root_source, "
+                         "else root_pid)")
     sp.add_argument("--mode", default="bipartite", choices=["bipartite", "temporal"],
                     help="Matching strategy (default: bipartite)")
     sp.add_argument("--column", default="variant_benchmark",
