@@ -155,8 +155,15 @@ def test_off_mode_screens_nothing():
 
 def test_nextclade_mode_falls_back_when_the_tool_is_missing(tmp_path, monkeypatch):
     import os
+    dataset = tmp_path / "data" / "sars-cov-2-nextclade-defaults.zip"
+    dataset.parent.mkdir(parents=True)
+    dataset.write_text("")
     monkeypatch.setattr(qc.shutil, "which", lambda _n: None)
-    monkeypatch.setattr(os, "environ", {"NEXTSTRAIN_HOME": str(tmp_path / "absent")})
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {"NEXTSTRAIN_HOME": str(tmp_path / "absent"), "HOME": str(tmp_path / "absent")},
+    )
     recs = {"clean": "A" * 29903, "ambiguous": "N" * 3000 + "A" * 26903}
     fails, status = qc.screen(recs, ["B.1.617.2"], mode="nextclade", ncov_dir=tmp_path)
     assert status.startswith("WARNING")

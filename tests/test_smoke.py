@@ -440,7 +440,7 @@ def test_resolve_benchmark_input_modes(tmp_path):
     # auto, file absent -> skip with a reason, never an error
     c = Config({**base, "benchmark": {"truth_mugration": "auto"}})
     p, why = c.resolve_benchmark_input("benchmark.truth_mugration", "mugration")
-    assert p is None and "not found" in why
+    assert p is None and "not there yet" in why
 
     # explicitly disabled
     c = Config({**base, "benchmark": {"allevents": "none"}})
