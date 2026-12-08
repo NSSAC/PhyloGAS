@@ -148,6 +148,27 @@ else:                                   # pragma: no cover
 ABM_CHAINS     = _sidecars.get("chains", "")
 ABM_DETECTIONS = _sidecars.get("sim_detections", "")
 
+try:
+    from phylogas import ids as _ids
+except ImportError:                     # pragma: no cover
+    _ids = None
+
+PATHOGEN_VIRUS = str(cfg("pathogen.virus", "ncov") or "ncov").strip()
+if _ids is not None:
+    try:
+        PATHOGEN_STRAIN_TAG = _ids.resolve_strain_tag(
+            cfg("pathogen.strain_tag", "EHip"), abm_type=ABM_PLATFORM
+        )
+    except ValueError as _exc:
+        raise WorkflowError(str(_exc))
+else:                                   # pragma: no cover
+    _raw_tag = str(cfg("pathogen.strain_tag", "EHip") or "EHip").strip()
+    PATHOGEN_STRAIN_TAG = (
+        ("ESC" if ABM_PLATFORM == "escape" else "EHip")
+        if _raw_tag.lower() == "auto"
+        else _raw_tag
+    )
+
 THRESHOLD     = cfg("genetic_painter.entropy_thresholds")
 PROBMATRIX    = cfg("genetic_painter.probability_matrix")
 def _existing_variant(path):
@@ -636,6 +657,8 @@ rule paint_network:
         num_ticks=cfg("genetic_painter.num_ticks"),
         start_date=cfg("genetic_painter.start_date"),
         painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+        virus=PATHOGEN_VIRUS,
+        strain_tag=PATHOGEN_STRAIN_TAG,
         mutation_model=cfg("genetic_painter.mutation_model", "rate_limit"),
         mutation_rate_per_cycle=cfg("genetic_painter.mutation_rate_per_cycle", None),
         initial_viral_load=cfg("genetic_painter.initial_viral_load", 10),
@@ -703,6 +726,12 @@ rule simulate_linelist:
         region=LOCATION.get("region", "North America"),
         division=LOCATION.get("division", "Virginia"),
         division_abbr=LOCATION.get("divisionAbbr", "VA"),
+        virus=PATHOGEN_VIRUS,
+        strain_tag=PATHOGEN_STRAIN_TAG,
+        virus_arg=(f" --virus {_json.dumps(PATHOGEN_VIRUS)}"
+                   if PATHOGEN_VIRUS != "ncov" else ""),
+        strain_tag_arg=(f" --strain_tag {PATHOGEN_STRAIN_TAG}"
+                        if PATHOGEN_STRAIN_TAG != "EHip" else ""),
         # One variant only, applied before the time filter.
         target_variant_arg=(f" --target_variant {_target_variant()}"
                             if _target_variant() else ""),
@@ -724,7 +753,7 @@ rule simulate_linelist:
         "--country {params.country:q} --region {params.region:q} "
         "--division {params.division:q} --division_abbr {params.division_abbr:q} "
         "--prefix_override {params.prefix_override:q}"
-        "{params.target_variant_arg}"
+        "{params.virus_arg}{params.strain_tag_arg}{params.target_variant_arg}"
 
 
 # --------------------------------------------------------------------------
@@ -828,64 +857,66 @@ rule subset_fasta:
 
 
 # --------------------------------------------------------------------------
-# Stage 6: phylodynamic reconstruction  (Nextstrain)
+# Stage 6: phylodynamic reconstruction  (Nextstrain / Augur)
 # --------------------------------------------------------------------------
 if cfg("nextstrain.enabled", False):
+
+    try:
+        from phylogas.nextstrain_recipes import resolve_pathogen_recipe as _resolve_ns_recipe
+        _NS_RECIPE = _resolve_ns_recipe(config, Path(workflow.basedir))
+        NS_BACKEND = _NS_RECIPE.backend
+        NS_JSON_PREFIX = str(
+            cfg("nextstrain.auspice_json_prefix", "") or _NS_RECIPE.auspice_json_prefix or "ncov"
+        )
+    except Exception as _ns_exc:
+        if isinstance(_ns_exc, (FileNotFoundError, ValueError)):
+            raise WorkflowError(str(_ns_exc))
+        NS_BACKEND = str(cfg("nextstrain.backend", "workflow_repo") or "workflow_repo")
+        NS_JSON_PREFIX = str(cfg("nextstrain.auspice_json_prefix", "ncov") or "ncov")
 
     NS_DIR    = cfg("nextstrain.dir", "")
     NS_STAGE  = cfg("nextstrain.stage_subdir", "data/phylogas")
     NS_RUNNER = cfg("nextstrain.runner", "nextstrain")
-    # Only meaningful for runner: snakemake. Snakemake builds ncov's own
-    # workflow/envs/nextstrain.yaml per working directory unless told to share
-    # one prefix, and that env is a multi-GB solve we do not want repeated per
-    # arm. Empty means "let snakemake decide" (.snakemake/conda under the ncov
-    # checkout).
     NS_CONDA_PREFIX = cfg("nextstrain.conda_prefix", "")
     NS_OUT    = cfg("nextstrain.outdir", f"{RESULTS}/04_nextstrain_builds")
+    NS_STAGE_BASE = f"{NS_OUT}/_stage" if NS_BACKEND == "generic_augur" else NS_DIR
 
-    # nextstrain.builds decides which arms exist. A `strategy` entry expands to
-    # one arm per algorithm (defaulting to sampling.algorithms); an
-    # `all_infections` entry is a single arm with its own inputs and its own
-    # subsampling scheme.
     NS_STRATEGY_ARMS = _ns_recipes()
     NS_ALL_INFECTIONS = _ns_all_infections()
     NS_ARMS = _ns_arms()
 
     NS_CLOCK = _clock_invocations()
 
-    rule ncov_checkout:
-        """Clone this project's own ncov checkout on first use.
+    if NS_BACKEND == "workflow_repo":
 
-        Per-project because ncov writes results/combined_* at fixed paths that
-        every build in one checkout shares; concurrent projects in a single
-        checkout corrupt each other. An existing checkout is left untouched
-        (the rule has no inputs, so it never reruns once the Snakefile exists).
-        """
-        output:
-            f"{NS_DIR}/Snakefile",
-        params:
-            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
-        shell:
-            "phylogas ncov-checkout --config {params.config}"
+        rule ncov_checkout:
+            """Clone this project's own Nextstrain workflow checkout on first use."""
+            output:
+                f"{NS_DIR}/Snakefile",
+            params:
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            shell:
+                "phylogas ncov-checkout --config {params.config}"
+
+    def _ns_checkout_dep(wildcards):
+        return {"ncov": f"{NS_DIR}/Snakefile"} if NS_BACKEND == "workflow_repo" else {}
 
     rule nextstrain_config_strategy:
-        """Render, stage and validate the ncov config for one sampling arm.
-
-        Validation is the point of making this its own rule: it refuses a
-        build whose sequences do not join to its metadata, or whose traits
-        cannot be scored, before any hours are spent.
-        """
+        """Render, stage and validate the Stage 04 config for one sampling arm."""
         wildcard_constraints:
             recipe=("|".join(re.escape(r) for r in NS_STRATEGY_ARMS)
                     if NS_STRATEGY_ARMS else "$^")
         input:
+            unpack(_ns_checkout_dep),
             fasta=f"{SAMPLE_DIR}/{PROJECT}.{{recipe}}.fasta{_EXT}",
             metadata=f"{SAMPLE_DIR}/{{recipe}}_samples.csv.xz",
-            ncov=f"{NS_DIR}/Snakefile",
         output:
-            configfile=f"{NS_DIR}/{NS_STAGE}/{{recipe}}/config.yaml",
+            configfile=f"{NS_STAGE_BASE}/{NS_STAGE}/{{recipe}}/config.yaml",
         params:
             config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            ns_recipe=cfg("nextstrain.recipe", "ncov"),
+            ns_recipe_dir=cfg("nextstrain.recipe_dir", ""),
+            ns_backend=NS_BACKEND,
         shell:
             "phylogas nextstrain-config --config {params.config} "
             "--build-type strategy --recipe {wildcards.recipe}"
@@ -894,106 +925,87 @@ if cfg("nextstrain.enabled", False):
 
         rule nextstrain_config_all_infections:
             """The specialised arm: every painted infection plus the all-events
-            line list, capped by the country_17k scheme. Separate from the
-            strategy rule because its inputs differ, not just its subsampling.
-            """
+            line list, capped by the country_17k scheme."""
             input:
+                unpack(_ns_checkout_dep),
                 fasta=PAINTED_FASTA,
                 metadata=ALLEVENTS_OUT,
-                ncov=f"{NS_DIR}/Snakefile",
             output:
-                configfile=f"{NS_DIR}/{NS_STAGE}/all_infections/config.yaml",
+                configfile=f"{NS_STAGE_BASE}/{NS_STAGE}/all_infections/config.yaml",
             params:
                 config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+                ns_recipe=cfg("nextstrain.recipe", "ncov"),
+                ns_recipe_dir=cfg("nextstrain.recipe_dir", ""),
+                ns_backend=NS_BACKEND,
             shell:
                 "phylogas nextstrain-config --config {params.config} "
                 "--build-type all_infections"
 
-    rule nextstrain_build:
-        """Run the ncov workflow through the Nextstrain CLI.
+    if NS_BACKEND == "generic_augur":
 
-        `nextstrain build` resolves the runtime (docker / conda / singularity /
-        ambient) from `nextstrain check-setup --set-default`, so the same rule
-        works on a laptop and on a cluster. It also mounts only the build
-        directory, which is why nextstrain_config stages inputs inside the
-        checkout and writes relative paths.
+        rule nextstrain_build:
+            """Run the self-contained disease-agnostic Augur pipeline for one arm."""
+            wildcard_constraints:
+                arm=("|".join(re.escape(a) for a in NS_ARMS)
+                     if NS_ARMS else "$^")
+            input:
+                configfile=f"{NS_STAGE_BASE}/{NS_STAGE}/{{arm}}/config.yaml",
+            output:
+                auspice=f"{NS_OUT}/{{arm}}/auspice.json",
+            params:
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+            threads: 8
+            shell:
+                "phylogas nextstrain-build --config {params.config} "
+                "--arm {wildcards.arm} --threads {threads}"
 
-        Set nextstrain.runner: snakemake to bypass the CLI and call snakemake
-        directly, which needs the full ncov environment already active.
-        """
-        wildcard_constraints:
-            arm=("|".join(re.escape(a) for a in NS_ARMS)
-                 if NS_ARMS else "$^")
-        input:
-            configfile=f"{NS_DIR}/{NS_STAGE}/{{arm}}/config.yaml",
-        output:
-            auspice=f"{NS_OUT}/{{arm}}/auspice.json",
-        params:
-            ns_dir=NS_DIR,
-            rel_config=f"{NS_STAGE}/{{arm}}/config.yaml",
-            runner=NS_RUNNER,
-            conda_prefix=(f"--conda-prefix {NS_CONDA_PREFIX}"
-                          if NS_CONDA_PREFIX else ""),
-            project=PROJECT,
-            json_prefix=cfg("nextstrain.auspice_json_prefix", "ncov"),
-        threads: 8
-        shell:
-            r"""
-            # One arm at a time per checkout. ncov writes several paths that
-            # are fixed per checkout rather than per build --
-            # results/combined_sequences_for_subsampling.fasta.xz,
-            # results/combined_metadata.tsv.xz, results/index.tsv.xz -- so two
-            # arms building at once corrupt each other's inputs: one rewrites
-            # combined_* while the other is reading it, and combine_samples or
-            # index_sequences dies. Snakemake would otherwise run them
-            # together, since --cores on a 32-core node admits four jobs at
-            # `threads: 8`. The lock lives in the checkout, so different
-            # states (which have their own checkouts) still run in parallel.
-            exec 9>"{params.ns_dir}/.phylogas_ncov.lock"
-            flock -x 9
-            # Those same shared paths hold whichever arm built last, and
-            # their mtime can be newer than this arm's staged inputs -- which
-            # would let Snakemake call them up to date and build this arm's
-            # tree from the previous arm's sequences, silently. Dropping them
-            # forces three cheap rules to rerun per arm (recombine, remetadata,
-            # reindex: minutes) rather than trusting the input-set trigger to
-            # fire across two different configfiles.
-            rm -f {params.ns_dir}/results/combined_sequences_for_subsampling.fasta.xz \
-                  {params.ns_dir}/results/combined_metadata.tsv.xz \
-                  {params.ns_dir}/results/index.tsv.xz
-            if [ "{params.runner}" = "nextstrain" ]; then
-                nextstrain build {params.ns_dir} \
-                    --configfile {params.rel_config} \
-                    --cores {threads} --rerun-incomplete --nolock
-            else
-                snakemake --snakefile {params.ns_dir}/Snakefile \
-                    --directory {params.ns_dir} \
-                    --configfile {params.ns_dir}/{params.rel_config} \
-                    --use-conda {params.conda_prefix} \
-                    --cores {threads} --rerun-incomplete --nolock
-            fi
-            mkdir -p $(dirname {output.auspice})
-            # Spelled out rather than globbed on the arm suffix: a glob also
-            # matches the _tip-frequencies and _root-sequence siblings, which
-            # would cp three files onto one destination path.
-            cp {params.ns_dir}/auspice/{params.json_prefix}_{params.project}_{wildcards.arm}.json \
-               {output.auspice}
-            """
+    else:
+
+        rule nextstrain_build:
+            """Run the external Nextstrain pathogen workflow checkout."""
+            wildcard_constraints:
+                arm=("|".join(re.escape(a) for a in NS_ARMS)
+                     if NS_ARMS else "$^")
+            input:
+                configfile=f"{NS_DIR}/{NS_STAGE}/{{arm}}/config.yaml",
+            output:
+                auspice=f"{NS_OUT}/{{arm}}/auspice.json",
+            params:
+                ns_dir=NS_DIR,
+                rel_config=f"{NS_STAGE}/{{arm}}/config.yaml",
+                runner=NS_RUNNER,
+                conda_prefix=(f"--conda-prefix {NS_CONDA_PREFIX}"
+                              if NS_CONDA_PREFIX else ""),
+                project=PROJECT,
+                json_prefix=NS_JSON_PREFIX,
+            threads: 8
+            shell:
+                r"""
+                exec 9>"{params.ns_dir}/.phylogas_ncov.lock"
+                flock -x 9
+                rm -f {params.ns_dir}/results/combined_sequences_for_subsampling.fasta.xz \
+                      {params.ns_dir}/results/combined_metadata.tsv.xz \
+                      {params.ns_dir}/results/index.tsv.xz
+                if [ "{params.runner}" = "nextstrain" ]; then
+                    nextstrain build {params.ns_dir} \
+                        --configfile {params.rel_config} \
+                        --cores {threads} --rerun-incomplete --nolock
+                else
+                    snakemake --snakefile {params.ns_dir}/Snakefile \
+                        --directory {params.ns_dir} \
+                        --configfile {params.ns_dir}/{params.rel_config} \
+                        --use-conda {params.conda_prefix} \
+                        --cores {threads} --rerun-incomplete --nolock
+                fi
+                mkdir -p $(dirname {output.auspice})
+                cp {params.ns_dir}/auspice/{params.json_prefix}_{params.project}_{wildcards.arm}.json \
+                   {output.auspice}
+                """
 
     if NS_CLOCK:
 
         rule clock_estimates:
-            """Measure, infer and record the molecular clock rate per arm.
-
-            One rule rather than one per arm, because the CLI accumulates into
-            a single CSV -- replacing any existing row for the same
-            (arm, quantity) -- so concatenating ragged per-arm files is
-            unnecessary.
-
-            The builds are inputs only when the mode needs them: `truth` is
-            tree-free and reads the painted sequences directly, while
-            `inferred` and `operational` need a finished ncov build.
-            """
+            """Measure, infer and record the molecular clock rate per arm."""
             input:
                 fasta=PAINTED_FASTA,
                 metadata=PAINTED_META,
@@ -1006,18 +1018,15 @@ if cfg("nextstrain.enabled", False):
                 config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
                 arms=" ".join(NS_ARMS),
                 modes=" ".join(NS_CLOCK),
-                ns_dir=NS_DIR,
+                stage_base=NS_STAGE_BASE,
                 project=PROJECT,
             shell:
                 r"""
                 for arm in {params.arms}; do
                   for mode in {params.modes}; do
-                    phylogas benchmark clock --config {params.config}                         --arm "$arm" --mode "$mode"                         --build-dir {params.ns_dir}/results/{params.project}_"$arm"                         --out {output.csv} || true
+                    phylogas benchmark clock --config {params.config}                         --arm "$arm" --mode "$mode"                         --build-dir {params.stage_base}/results/{params.project}_"$arm"                         --out {output.csv} || true
                   done
                 done
-                # The loop tolerates per-arm failures -- a missing augur, say --
-                # but the target must exist for the DAG, and an empty file is
-                # more honest than a stale one.
                 test -f {output.csv} || : > {output.csv}
                 """
 

@@ -1,0 +1,11 @@
+# =========================================================================
+# Bundled Nextstrain pathogen recipe manifest: SARS-CoV-2 (nextstrain/ncov)
+# =========================================================================
+name: ncov
+description: "Official Nextstrain SARS-CoV-2 workflow (nextstrain/ncov)"
+backend: workflow_repo
+repo: "https://github.com/nextstrain/ncov.git"
+auspice_json_prefix: "ncov"
+default_virus: "ncov"
+root_id: "Wuhan/Hu-1/2019"
+base_config: "base.yaml"

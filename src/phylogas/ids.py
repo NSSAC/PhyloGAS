@@ -33,6 +33,41 @@ on the other.
 from __future__ import annotations
 
 import datetime as _dt
+import re
+
+DEFAULT_STRAIN_TAG = "EHip"
+PLATFORM_STRAIN_TAGS = {
+    "epihiper": "EHip",
+    "escape": "ESC",
+}
+_STRAIN_ALIAS_RE = re.compile(r"^[^/]+/[^/]+?-([0-9]+\.[0-9]+)/[0-9]{4}$")
+
+
+def validate_strain_tag(tag: str) -> str:
+    """Validate and return a clean strain tag token (e.g. ``'EHip'``, ``'ESC'``)."""
+    t = str(tag or DEFAULT_STRAIN_TAG).strip()
+    if not t or any(ch in t for ch in ("/", "-", " ", "\t", "\n")):
+        raise ValueError(
+            f"strain_tag must be a single token without '/' or '-', got {tag!r}"
+        )
+    return t
+
+
+def resolve_strain_tag(tag: str | None = None, abm_type: str | None = None) -> str:
+    """Resolve ``pathogen.strain_tag`` (supporting ``'auto'`` -> platform tag)."""
+    if tag is None or str(tag).strip() == "":
+        return DEFAULT_STRAIN_TAG
+    raw = str(tag).strip()
+    if raw.lower() == "auto":
+        plat = str(abm_type or "epihiper").strip().lower()
+        return PLATFORM_STRAIN_TAGS.get(plat, DEFAULT_STRAIN_TAG)
+    return validate_strain_tag(raw)
+
+
+def parse_alias_from_strain(strain: str) -> str | None:
+    """Extract ``'{pid}.{tick}'`` from ``'<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>'``."""
+    m = _STRAIN_ALIAS_RE.match(str(strain or "").strip())
+    return m.group(1) if m else None
 
 
 def _as_int(value, what: str) -> int:
@@ -98,7 +133,7 @@ def exposure_year(start_date, start_tick, tick) -> int:
     return exposure_date(start_date, start_tick, tick).year
 
 
-def strain_id(country, division_abbr, pid, tick, year) -> str:
+def strain_id(country, division_abbr, pid, tick, year, tag: str = DEFAULT_STRAIN_TAG) -> str:
     """Return the Nextstrain ``strain`` identifier.
 
     ``year`` is passed in rather than derived so callers that already have a
@@ -106,11 +141,14 @@ def strain_id(country, division_abbr, pid, tick, year) -> str:
 
     >>> strain_id("USA", "VA", 123, 45, 2021)
     'USA/VA-EHip-123.45/2021'
+    >>> strain_id("USA", "VA", 123, 45, 2021, tag="ESC")
+    'USA/VA-ESC-123.45/2021'
     """
-    return f"{country}/{division_abbr}-EHip-{alias_pid(pid, tick)}/{_as_int(year, 'year')}"
+    t = validate_strain_tag(tag)
+    return f"{country}/{division_abbr}-{t}-{alias_pid(pid, tick)}/{_as_int(year, 'year')}"
 
 
-def strain_id_from_alias(country, division_abbr, alias, year) -> str:
+def strain_id_from_alias(country, division_abbr, alias, year, tag: str = DEFAULT_STRAIN_TAG) -> str:
     """``strain_id`` for a caller that already holds the ``alias_pid``.
 
     The painter builds the alias once per record and reuses it, so this avoids
@@ -118,15 +156,20 @@ def strain_id_from_alias(country, division_abbr, alias, year) -> str:
 
     >>> strain_id_from_alias("USA", "VA", "123.45", 2021)
     'USA/VA-EHip-123.45/2021'
+    >>> strain_id_from_alias("USA", "VA", "123.45", 2021, tag="ESC")
+    'USA/VA-ESC-123.45/2021'
     """
-    return f"{country}/{division_abbr}-EHip-{alias}/{_as_int(year, 'year')}"
+    t = validate_strain_tag(tag)
+    return f"{country}/{division_abbr}-{t}-{alias}/{_as_int(year, 'year')}"
 
 
-def strain_id_from_tick(country, division_abbr, pid, tick, start_date, start_tick) -> str:
+def strain_id_from_tick(
+    country, division_abbr, pid, tick, start_date, start_tick, tag: str = DEFAULT_STRAIN_TAG
+) -> str:
     """``strain_id`` with the year derived from the tick.
 
     >>> strain_id_from_tick("USA", "VA", 123, 428, "2021-04-07", 128)
     'USA/VA-EHip-123.428/2022'
     """
     return strain_id(country, division_abbr, pid, tick,
-                     exposure_year(start_date, start_tick, tick))
+                     exposure_year(start_date, start_tick, tick), tag=tag)

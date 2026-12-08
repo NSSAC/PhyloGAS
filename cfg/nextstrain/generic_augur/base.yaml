@@ -1,0 +1,42 @@
+# =========================================================================
+# Disease-agnostic Augur base parameters (consumed by `generic_augur` backend)
+# =========================================================================
+files:
+  lat_longs: "data/phylogas/_shared/custom_lat_longs.tsv"
+  auspice_config: "data/phylogas/_shared/auspice_config.json"
+
+filter:
+  # Minimum sequence length fraction relative to the reference genome when
+  # min_length is unset or null.
+  min_length_fraction: 0.85
+
+tree:
+  method: "iqtree"
+  substitution_model: "GTR"
+
+refine:
+  coalescent: "opt"
+  date_inference: "marginal"
+  clock_filter_iqd: 4
+  divergence_unit: "mutations"
+  # Optional fixed operational clock prior (subs/site/year). When null/omitted,
+  # TreeTime infers the substitution rate directly from tip dates.
+  clock_rate: null
+  clock_std_dev: null
+
+traits:
+  default:
+    # `county` is required by `phylogas benchmark mugration`.
+    columns: ["county", "country", "region"]
+    sampling_bias_correction: 2.5
+
+subsampling:
+  strategy_focal_context:
+    focal:
+      query: "--query \"(division == '{division}')\""
+    context:
+      max_sequences: 50
+      query: "--query \"(division != '{division}')\""
+  country_17k:
+    country:
+      max_sequences: 17000

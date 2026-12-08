@@ -1,0 +1,41 @@
+{
+  "title": "PhyloGAS Synthetic Avian Influenza (H5N1) Surveillance Build",
+  "maintainers": [
+    {"name": "NSSAC / Biocomplexity Institute", "url": "https://biocomplexity.virginia.edu"}
+  ],
+  "colorings": [
+    {"key": "gt", "title": "Genotype", "type": "categorical"},
+    {"key": "num_date", "title": "Date", "type": "continuous"},
+    {"key": "county", "title": "County", "type": "categorical"},
+    {"key": "division", "title": "Division", "type": "categorical"},
+    {"key": "country", "title": "Country", "type": "categorical"},
+    {"key": "region", "title": "Region", "type": "categorical"},
+    {"key": "age_group", "title": "Age Group", "type": "categorical"},
+    {"key": "sex", "title": "Sex", "type": "categorical"},
+    {"key": "symptom_severity", "title": "Clinical Severity", "type": "categorical"},
+    {"key": "variant_benchmark", "title": "Introduction Source / Lineage", "type": "categorical"}
+  ],
+  "geo_resolutions": [
+    "country",
+    "region",
+    "county"
+  ],
+  "panels": [
+    "tree",
+    "map",
+    "entropy"
+  ],
+  "display_defaults": {
+    "color_by": "county",
+    "geo_resolution": "county",
+    "map_triplicate": true
+  },
+  "filters": [
+    "country",
+    "region",
+    "county",
+    "age_group",
+    "symptom_severity",
+    "variant_benchmark"
+  ]
+}

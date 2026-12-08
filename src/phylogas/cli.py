@@ -101,6 +101,18 @@ def cmd_paint(args) -> int:
     reference_location = _location_json(gp + "reference_location",
                                         getattr(args, "reference_location", None))
 
+    from . import ids as _ids
+    raw_virus = pick("pathogen.virus", getattr(args, "virus", None))
+    raw_tag_flag = getattr(args, "strain_tag", None)
+    raw_tag_cfg = cfg.get("pathogen.strain_tag", default=None) if cfg is not None else None
+    resolved_tag = None
+    if raw_tag_flag is not None or raw_tag_cfg is not None:
+        abm_plat = _abm.platform(cfg) if cfg is not None else "epihiper"
+        resolved_tag = _ids.resolve_strain_tag(
+            raw_tag_flag if raw_tag_flag is not None else raw_tag_cfg,
+            abm_type=abm_plat,
+        )
+
     # The seed FASTA and the training alignment are produced by prep-seeds /
     # fetch-data under their own keys, so resolve them rather than trusting
     # genetic_painter.{seed,align}_fasta to have been edited by hand.
@@ -168,6 +180,8 @@ def cmd_paint(args) -> int:
         ("--max_burst_size", pick(gp + "max_burst_size", None)),
         ("--location", location),
         ("--reference_location", reference_location),
+        ("--virus", raw_virus),
+        ("--strain_tag", resolved_tag),
     ]
     # Create the directories the painter writes into. It does not make them
     # itself, so `train` failed outright when the configured entropy-map
@@ -217,7 +231,7 @@ def cmd_train(args) -> int:
         "input_graph_csv", "output_prefix", "start_date", "start_tick", "num_ticks",
         "reference", "compression", "compression_level", "compression_threads",
         "persontrait_file", "add_metadata", "painted_prefix", "initial_viral_load",
-        "mutation_rate_per_cycle", "seed_fasta", "linelist_filter",
+        "mutation_rate_per_cycle", "virus", "strain_tag", "seed_fasta", "linelist_filter",
     ):
         setattr(args, attr, None)
     args.mutation_model = None
@@ -403,36 +417,13 @@ def _parse_date(value):
 def _context_ids(explicit=None, cfg=None):
     """Sequence ids that legitimately have no line-list row.
 
-    The reference and the clade anchor are analysis *context*, not simulated
-    infections, so they never appear in the TwinSampler line list. With
-    `genetic_painter.emit_reference` on, the painted FASTA carries the
-    reference -- and a join check that counted it as unmatched would block a
-    build over a record that is supposed to be there.
-
-    Read from cfg/nextstrain/reference_id.txt (which ncov's subsampling
-    `include` also uses) plus the first header ID of `genetic_painter.reference_fasta`
-    when a project config is supplied, so non-COVID reference genomes are
-    exempted automatically without editing tracked ncov files.
+    Resolves from `nextstrain.context_ids`, the active pathogen recipe's
+    `reference_id.txt` (falling back to `cfg/nextstrain/ncov/reference_id.txt`),
+    and the first header ID of `genetic_painter.reference_fasta`.
     """
-    if explicit:
-        return {i.strip() for i in explicit if i.strip()}
-    out = set()
-    f = _REPO_ROOT / "cfg" / "nextstrain" / "reference_id.txt"
-    if f.is_file():
-        for line in f.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                out.add(line)
-    if cfg is not None:
-        ref_path = cfg.get("genetic_painter.reference_fasta", default=None)
-        if ref_path and Path(str(ref_path)).is_file():
-            try:
-                ref_ids = _fasta_ids(ref_path)
-                if ref_ids:
-                    out.add(ref_ids[0])
-            except OSError:
-                pass
-    return out
+    from .nextstrain_recipes import recipe_context_ids
+
+    return recipe_context_ids(_REPO_ROOT, cfg=cfg, explicit=explicit)
 
 
 def _open_text(path):
@@ -694,36 +685,43 @@ def cmd_sampling_calendar(args) -> int:
 
 
 def cmd_ncov_checkout(args) -> int:
-    """Make sure this project's ncov checkout (nextstrain.dir) exists.
+    """Make sure this project's external Nextstrain workflow checkout exists.
 
-    Each project builds in a checkout of its own: ncov writes
-    results/combined_* at fixed paths shared by every build in a checkout, so
-    two projects building in one checkout at once corrupt each other's inputs.
-    By default the checkout lives inside the project's results and is cloned
-    from nextstrain.repo at nextstrain.ref -- no path to configure. A local
-    nextstrain.source_dir is cloned from instead when set (for machines
-    without internet), and its already-downloaded Nextclade dataset is reused.
-
-    An existing checkout is left as it is.
+    When `nextstrain.recipe` / `nextstrain.backend` resolves to `generic_augur`,
+    no external checkout is required and this step exits 0 immediately.
     """
+    from .nextstrain_recipes import resolve_pathogen_recipe
+
     cfg = _load_config(args)
+    try:
+        pathogen_recipe = resolve_pathogen_recipe(cfg, _REPO_ROOT)
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
+
+    if pathogen_recipe.backend == "generic_augur":
+        print(
+            f"Stage 04 recipe '{pathogen_recipe.name}' uses backend 'generic_augur'; "
+            f"no external Nextstrain workflow clone needed."
+        )
+        return 0
+
     ns_dir = Path(str(cfg.get("nextstrain.dir", default="") or "")).expanduser()
     if not str(ns_dir) or str(ns_dir) == ".":
         sys.exit("ERROR: nextstrain.dir is empty.")
     source = str(cfg.get("nextstrain.source_dir", default="") or "")
-    repo = str(cfg.get("nextstrain.repo", default="") or NCOV_REPO_DEFAULT)
+    repo = str(pathogen_recipe.repo or NCOV_REPO_DEFAULT)
     ref = str(cfg.get("nextstrain.ref", default="") or "")
 
     if (ns_dir / "Snakefile").is_file():
         head = subprocess.run(["git", "-C", str(ns_dir), "rev-parse", "--short", "HEAD"],
                               capture_output=True, text=True).stdout.strip()
-        print(f"ncov checkout: {ns_dir} (existing{', at ' + head if head else ''})")
+        print(f"workflow checkout ({pathogen_recipe.name}): {ns_dir} (existing{', at ' + head if head else ''})")
     else:
         if ns_dir.exists() and any(ns_dir.iterdir()):
-            sys.exit(f"ERROR: {ns_dir} exists but is not an ncov checkout "
+            sys.exit(f"ERROR: {ns_dir} exists but is not a Nextstrain workflow checkout "
                      f"(no Snakefile). Remove it or point nextstrain.dir elsewhere.")
         origin = source or repo
-        print(f"ncov checkout: cloning {origin} -> {ns_dir}"
+        print(f"workflow checkout ({pathogen_recipe.name}): cloning {origin} -> {ns_dir}"
               + (f" at {ref}" if ref else ""))
         ns_dir.parent.mkdir(parents=True, exist_ok=True)
         if _run(["git", "clone", "--quiet", origin, str(ns_dir)], False) != 0:
@@ -743,29 +741,61 @@ def cmd_ncov_checkout(args) -> int:
     return 0
 
 
-def cmd_nextstrain_config(args) -> int:
-    """Render one ncov config for one arm, stage its inputs, and validate.
+def _stage_base_dir(cfg, pathogen_recipe, dir_override=None) -> Path:
+    """Base directory into which `nextstrain-config` stages `_shared/` and per-arm configs."""
+    if dir_override:
+        return Path(str(dir_override)).expanduser()
+    if pathogen_recipe.backend == "generic_augur":
+        out_root = Path(
+            str(
+                cfg.get(
+                    "nextstrain.outdir",
+                    default=f"{cfg.get('results_dir', default='results')}/04_nextstrain_builds",
+                )
+            )
+        ).expanduser()
+        return out_root / "_stage"
+    return Path(str(cfg.get("nextstrain.dir", default="") or "")).expanduser()
 
-    The output is base.yaml plus an `inputs`/`builds` overlay, written inside
-    the ncov checkout with paths relative to it. Validation runs first: a build
-    that cannot be scored, or whose sequences do not join to its metadata, is
-    refused here rather than discovered hours later.
+
+def cmd_nextstrain_config(args) -> int:
+    """Render one Nextstrain / Augur config for one arm, stage its inputs, and validate.
+
+    Supports multi-file pathogen recipe folders (`cfg/nextstrain/<recipe>/` or
+    `nextstrain.recipe_dir`) under either `workflow_repo` (external Nextstrain
+    pathogen checkout) or `generic_augur` (standalone disease-agnostic Augur).
     """
     import yaml
+    from .nextstrain_recipes import (
+        resolve_pathogen_recipe,
+        stage_recipe_assets_and_references,
+    )
 
     cfg = _load_config(args)
-    ns_dir = Path(str(_cfg_or_flag(cfg, "nextstrain.dir", args.dir, ""))).expanduser()
-    if not ns_dir.is_dir():
-        sys.exit(f"ERROR: no ncov checkout at {ns_dir or '(unset)'}.\n"
-                 f"       Create it with: phylogas ncov-checkout --config {args.config}")
-    if not (ns_dir / "Snakefile").is_file():
-        sys.exit(f"ERROR: {ns_dir} has no Snakefile; is it an ncov checkout?")
+    try:
+        pathogen_recipe = resolve_pathogen_recipe(
+            cfg,
+            _REPO_ROOT,
+            recipe_override=getattr(args, "pathogen_recipe", None),
+            recipe_dir_override=getattr(args, "recipe_dir", None),
+            backend_override=getattr(args, "backend", None),
+            base_override=args.base,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
 
-    base_path = Path(args.base) if args.base else (
-        _REPO_ROOT / "cfg" / "nextstrain" / "ncov" / "base.yaml")
-    if not base_path.is_file():
-        sys.exit(f"ERROR: base config not found: {base_path}")
-    base = yaml.safe_load(base_path.read_text()) or {}
+    ns_dir = _stage_base_dir(cfg, pathogen_recipe, dir_override=args.dir)
+    if pathogen_recipe.backend == "workflow_repo":
+        if not ns_dir.is_dir():
+            sys.exit(f"ERROR: no Nextstrain workflow checkout at {ns_dir or '(unset)'}.\n"
+                     f"       Create it with: phylogas ncov-checkout --config {args.config}")
+        if not (ns_dir / "Snakefile").is_file():
+            sys.exit(f"ERROR: {ns_dir} has no Snakefile; is it a Nextstrain workflow checkout?")
+    else:
+        ns_dir.mkdir(parents=True, exist_ok=True)
+
+    base_path = pathogen_recipe.base_path
+    base = yaml.safe_load(base_path.read_text(encoding="utf-8")) or {}
 
     # --- what this arm is -------------------------------------------------
     project = str(cfg.get("project_name", default="phylogas"))
@@ -797,9 +827,6 @@ def cmd_nextstrain_config(args) -> int:
                                               "/03_sampled_datasets")))
         comp = cfg.get("genetic_painter.compression", default="xz")
         ext = {"xz": ".xz", "bgzf": ".gz"}.get(comp, "")
-        # Both named by the recipe: subset_fasta writes
-        # <project>.<recipe>.fasta and BeyondBaseline writes
-        # <recipe>_samples.csv.xz, so one id locates the pair.
         aligned = (Path(args.aligned) if args.aligned
                    else sample_dir / f"{project}.{arm}.fasta{ext}")
         metadata = (Path(args.metadata) if args.metadata
@@ -810,9 +837,6 @@ def cmd_nextstrain_config(args) -> int:
         comp = cfg.get("genetic_painter.compression", default="xz")
         ext = {"xz": ".xz", "bgzf": ".gz"}.get(comp, "")
         aligned = Path(args.aligned) if args.aligned else Path(f"{prefix}.sequences.fasta{ext}")
-        # Every infection, not only the ascertained ones, so the all-events
-        # table rather than the line list. It has several rows per person, so
-        # it must be de-duplicated on `strain`; check-join warns if it is not.
         derived = cfg.ascertainment_outputs().get("allevents")
         metadata = Path(args.metadata) if args.metadata else Path(str(derived or ""))
         scheme = args.scheme or "country_17k"
@@ -829,6 +853,7 @@ def cmd_nextstrain_config(args) -> int:
                  "       phylogas benchmark mugration reads the traits JSON as\n"
                  "       models['county'], so a build without it cannot be scored.")
 
+    print(f"Recipe   : {pathogen_recipe.name}  (backend '{pathogen_recipe.backend}', dir {pathogen_recipe.recipe_dir})")
     print(f"Arm      : {arm}  (build '{build_name}', scheme '{scheme}')")
     print(f"Sequences: {aligned}")
     print(f"Metadata : {metadata}")
@@ -847,14 +872,10 @@ def cmd_nextstrain_config(args) -> int:
           f"metadata row"
           + (f"  ({len(exempt)} context record(s) exempt)" if exempt else ""))
     if exempt and args.build_type != "all_infections":
-        # Both inputs then carry the root. data/reference/reference.fasta is
-        # byte-identical to ncov's copy, so whichever ncov keeps is the same
-        # sequence -- harmless, just redundant.
         print(f"  note: this arm already contains {', '.join(sorted(exempt))}, "
-              f"which reference_data also supplies (identical sequence, so "
-              f"harmless).")
+              f"which reference_data also supplies (harmless).")
     if missing:
-        print("\nSequences ncov would drop:", file=sys.stderr)
+        print("\nSequences Nextstrain would drop:", file=sys.stderr)
         for sid in sorted(missing)[:5]:
             print(f"  {sid}", file=sys.stderr)
         if len(missing) > 5:
@@ -863,20 +884,28 @@ def cmd_nextstrain_config(args) -> int:
                  f"Run:\n       phylogas check-join -f {aligned} -m {metadata}")
     if len(meta_vals) != len(set(meta_vals)):
         print(f"  note: metadata has {len(meta_vals) - len(set(meta_vals)):,} "
-              f"duplicate '{args.column}' rows; ncov wants one per sequence")
+              f"duplicate '{args.column}' rows; Nextstrain wants one per sequence")
 
     # --- stage ------------------------------------------------------------
     stage_root = Path(str(cfg.get("nextstrain.stage_subdir", default="data/phylogas")))
     shared_rel = stage_root / "_shared"
     arm_rel = stage_root / arm
 
-    for name in _NS_SHARED:
-        src = _REPO_ROOT / "cfg" / "nextstrain" / name
-        if src.is_file():
-            _stage(src, ns_dir / shared_rel / name)
-        else:
-            print(f"  WARNING: {src.name} not in cfg/nextstrain/; "
-                  f"base.yaml may reference it", file=sys.stderr)
+    try:
+        ref_summary = stage_recipe_assets_and_references(
+            pathogen_recipe,
+            base,
+            ns_dir / shared_rel,
+            _stage,
+            cfg=cfg,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
+
+    print(
+        f"Reference: {ref_summary.root_id}  "
+        f"({ref_summary.mode}, {len(ref_summary.context_ids)} context record(s))"
+    )
 
     aligned_rel = arm_rel / Path(aligned).name
     metadata_rel = arm_rel / Path(metadata).name
@@ -885,13 +914,8 @@ def cmd_nextstrain_config(args) -> int:
     print(f"Staged   : {ns_dir / arm_rel}  ({how_a}/{how_m})")
 
     # --- render -----------------------------------------------------------
-    overlay = {
+    overlay: dict = {
         "inputs": [
-            # Origin names must be unique ACROSS CONCURRENT STATE RUNS: ncov
-            # writes results/aligned_{origin}.fasta.xz and
-            # results/sanitized_metadata_{origin}.tsv.xz in the shared ncov
-            # checkout, so a fixed "reference_data" had every state writing the
-            # same two files at once.
             {"name": f"{project}_reference",
              "metadata": str(shared_rel / "references_metadata.tsv"),
              "aligned": str(shared_rel / "references_sequences.fasta")},
@@ -902,15 +926,16 @@ def cmd_nextstrain_config(args) -> int:
         "builds": {
             build_name: {
                 "subsampling_scheme": scheme,
-                # Substituted into the scheme's {division} queries.
                 "division": division,
             },
         },
     }
     merged = _deep_merge(_retarget_shared(base, shared_rel), overlay)
+    if pathogen_recipe.backend == "generic_augur" or not (merged.get("refine") or {}).get("root"):
+        merged.setdefault("refine", {})
+        if not merged["refine"].get("root"):
+            merged["refine"]["root"] = ref_summary.root_id
 
-    # Catch drift between base.yaml's shared-file names and what _NS_SHARED
-    # actually stages, while the error can still name the file.
     missing_shared = sorted({
         v for v in _walk_strings(merged)
         if v.startswith(str(shared_rel)) and not (ns_dir / v).exists()
@@ -918,33 +943,142 @@ def cmd_nextstrain_config(args) -> int:
     if missing_shared:
         sys.exit("ERROR: config references staged shared files that are not "
                  "present:\n" + "\n".join(f"  {ns_dir / v}" for v in missing_shared)
-                 + "\n       expected from cfg/nextstrain/; see _NS_SHARED in cli.py.")
+                 + f"\n       expected from {pathogen_recipe.recipe_dir} or {pathogen_recipe.shared_dir}.")
 
     out = ns_dir / arm_rel / "config.yaml"
     header = (f"# Generated by `phylogas nextstrain-config` -- do not edit.\n"
+              f"# recipe: {pathogen_recipe.name} ({pathogen_recipe.backend})\n"
               f"# arm: {arm}   build: {build_name}   scheme: {scheme}\n"
-              f"# base: {base_path}\n"
-              f"# ncov deep merges its defaults/parameters.yaml under this file.\n")
-    out.write_text(header + yaml.safe_dump(merged, sort_keys=False, default_flow_style=False))
+              f"# base: {base_path}\n")
+    out.write_text(
+        header + yaml.safe_dump(merged, sort_keys=False, default_flow_style=False),
+        encoding="utf-8",
+    )
     print(f"Wrote    : {out}")
 
-    runner = str(cfg.get("nextstrain.runner", default="nextstrain"))
-    if runner == "nextstrain":
-        cmd = f"nextstrain build {ns_dir} --configfile {arm_rel / 'config.yaml'}"
+    if pathogen_recipe.backend == "generic_augur":
+        cmd = f"phylogas nextstrain-build --config {args.config} --arm {arm}"
     else:
-        # --directory because ncov writes auspice/ and results/ relative to the
-        # working directory, not to the Snakefile. --use-conda because every
-        # ncov rule carries `conda: config["conda_environment"]`, which is
-        # inert without it -- and with it, ncov's own pinned augur/nextclade
-        # are used instead of whatever happens to be on PATH.
-        prefix = str(cfg.get("nextstrain.conda_prefix", default="") or "")
-        cmd = (f"snakemake --snakefile {ns_dir / 'Snakefile'} "
-               f"--directory {ns_dir} "
-               f"--configfile {ns_dir / arm_rel / 'config.yaml'} "
-               f"--use-conda "
-               + (f"--conda-prefix {prefix} " if prefix else "")
-               + "--cores all")
+        runner = str(cfg.get("nextstrain.runner", default="nextstrain"))
+        if runner == "nextstrain":
+            cmd = f"nextstrain build {ns_dir} --configfile {arm_rel / 'config.yaml'}"
+        else:
+            prefix = str(cfg.get("nextstrain.conda_prefix", default="") or "")
+            cmd = (f"snakemake --snakefile {ns_dir / 'Snakefile'} "
+                   f"--directory {ns_dir} "
+                   f"--configfile {ns_dir / arm_rel / 'config.yaml'} "
+                   f"--use-conda "
+                   + (f"--conda-prefix {prefix} " if prefix else "")
+                   + "--cores all")
     print(f"\nRun with:\n  {cmd}")
+    return 0
+
+
+def cmd_nextstrain_build(args) -> int:
+    """Execute one Stage 04 phylodynamic build arm (`generic_augur` or `workflow_repo`)."""
+    from .nextstrain_recipes import resolve_pathogen_recipe, run_generic_augur_build
+
+    cfg = _load_config(args)
+    try:
+        pathogen_recipe = resolve_pathogen_recipe(
+            cfg,
+            _REPO_ROOT,
+            recipe_override=getattr(args, "pathogen_recipe", None),
+            recipe_dir_override=getattr(args, "recipe_dir", None),
+            backend_override=getattr(args, "backend", None),
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
+
+    arm = (
+        "all_infections"
+        if args.arm == "all_infections"
+        else _resolve_recipe(str(args.arm))
+    )
+    project = str(cfg.get("project_name", default="phylogas"))
+    stage_base = _stage_base_dir(cfg, pathogen_recipe, dir_override=args.dir)
+    stage_root = Path(str(cfg.get("nextstrain.stage_subdir", default="data/phylogas")))
+    arm_cfg = stage_base / stage_root / arm / "config.yaml"
+    if not arm_cfg.is_file() and not args.dry_run:
+        sys.exit(
+            f"ERROR: staged arm config not found: {arm_cfg}\n"
+            f"       Run `phylogas nextstrain-config --config {args.config} ...` first."
+        )
+
+    ns_out = Path(
+        str(
+            args.out
+            or cfg.get(
+                "nextstrain.outdir",
+                default=f"{cfg.get('results_dir', default='results')}/04_nextstrain_builds",
+            )
+        )
+    ).expanduser()
+    out_auspice = (
+        ns_out if str(ns_out).endswith(".json") else (ns_out / arm / "auspice.json")
+    )
+
+    if pathogen_recipe.backend == "generic_augur":
+        augur_bin = getattr(args, "augur", None) or cfg.get("nextstrain.augur", default=None)
+        try:
+            return run_generic_augur_build(
+                stage_root_dir=stage_base,
+                arm_config_path=arm_cfg,
+                out_auspice_path=out_auspice,
+                build_results_dir=stage_base / "results" / f"{project}_{arm}",
+                threads=int(args.threads or 4),
+                augur_bin=str(augur_bin) if augur_bin else None,
+                dry_run=bool(args.dry_run),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            sys.exit(f"ERROR: {exc}")
+
+    # workflow_repo execution
+    rel_cfg = stage_root / arm / "config.yaml"
+    runner = str(cfg.get("nextstrain.runner", default="nextstrain"))
+    threads = str(max(1, int(args.threads or 4)))
+    for stale in (
+        "results/combined_sequences_for_subsampling.fasta.xz",
+        "results/combined_metadata.tsv.xz",
+        "results/index.tsv.xz",
+    ):
+        p = stage_base / stale
+        if p.exists() and not args.dry_run:
+            p.unlink(missing_ok=True)
+
+    if runner == "nextstrain":
+        cmd = [
+            "nextstrain", "build", str(stage_base),
+            "--configfile", str(rel_cfg),
+            "--cores", threads, "--rerun-incomplete", "--nolock",
+        ]
+    else:
+        prefix = str(cfg.get("nextstrain.conda_prefix", default="") or "")
+        cmd = [
+            "snakemake",
+            "--snakefile", str(stage_base / "Snakefile"),
+            "--directory", str(stage_base),
+            "--configfile", str(stage_base / rel_cfg),
+            "--use-conda",
+        ]
+        if prefix:
+            cmd += ["--conda-prefix", prefix]
+        cmd += ["--cores", threads, "--rerun-incomplete", "--nolock"]
+
+    rc = _run(cmd, args.dry_run)
+    if rc != 0 or args.dry_run:
+        return rc
+
+    src_json = (
+        stage_base
+        / "auspice"
+        / f"{pathogen_recipe.auspice_json_prefix}_{project}_{arm}.json"
+    )
+    if not src_json.is_file():
+        sys.exit(f"ERROR: expected workflow output not found: {src_json}")
+    out_auspice.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_json, out_auspice)
+    print(f"Copied   : {src_json} -> {out_auspice}")
     return 0
 
 
@@ -2374,15 +2508,30 @@ def _benchmark_clock(args) -> int:
                           f"{exc}); mu_truth is unaffected", file=sys.stderr)
 
     # --- mu_sim / mu_real: unconstrained augur refine --------------------
+    def _default_build_dir():
+        project = _cfgget("project_name", "phylogas")
+        if cfg is not None:
+            try:
+                from .nextstrain_recipes import resolve_pathogen_recipe
+
+                rec = resolve_pathogen_recipe(cfg, _REPO_ROOT)
+                sb = _stage_base_dir(cfg, rec)
+                cand = sb / "results" / f"{project}_{arm}"
+                if cand.is_dir():
+                    return str(cand)
+            except (FileNotFoundError, ValueError):
+                pass
+        ns_dir = _cfgget("nextstrain.dir", "")
+        if ns_dir:
+            return str(Path(ns_dir) / "results" / f"{project}_{arm}")
+        return None
+
+    resolved_build_dir = args.build_dir or _default_build_dir()
+
     if "inferred" in want:
-        build = args.build_dir
-        if not build:
-            ns_dir = _cfgget("nextstrain.dir", "")
-            project = _cfgget("project_name", "phylogas")
-            if ns_dir:
-                build = str(Path(ns_dir) / "results" / f"{project}_{arm}")
+        build = resolved_build_dir
         if not build or not Path(build).is_dir():
-            print(f"  inferred: skipped, no ncov build directory "
+            print(f"  inferred: skipped, no Stage 04 build directory "
                   f"(pass --build-dir; expected results/<project>_<arm>)",
                   file=sys.stderr)
         else:
@@ -2393,8 +2542,8 @@ def _benchmark_clock(args) -> int:
     # --- mu_operational: what ncov assumed -------------------------------
     if "operational" in want:
         bl = args.branch_lengths
-        if not bl and args.build_dir:
-            bl = str(Path(args.build_dir) / "branch_lengths.json")
+        if not bl and resolved_build_dir:
+            bl = str(Path(resolved_build_dir) / "branch_lengths.json")
         if not bl or not Path(bl).exists():
             print("  operational: skipped, no branch_lengths.json "
                   "(pass --branch-lengths)", file=sys.stderr)
@@ -2803,16 +2952,11 @@ def _resolve_stage(key, cfgkey, cfg):
 _TS_REQUIRED_FLAGS = ("--division_abbr",)
 
 
-def _report_twinsampler() -> None:
-    """Report the TwinSampler CLI, and whether it is new enough.
-
-    PhyloGAS and TwinSampler are separate repos installed separately, so an
-    install can lag a PhyloGAS pull. Being on PATH is not enough: the
-    geography flags arrived in TwinSampler bf8e68b, and without them
-    `simulate_linelist` exits 2 before doing any work.
-    """
+def _report_twinsampler(cfg=None) -> None:
+    """Report the TwinSampler CLI, and whether it is new enough."""
     import shutil
     import subprocess
+    from . import ids as _ids
 
     label = "TwinSampler"
     exe = shutil.which("simulate_linelist")
@@ -2827,7 +2971,19 @@ def _report_twinsampler() -> None:
         print(f"  [MISS] {label:28s} simulate_linelist not runnable: {exc}")
         return
 
-    stale = [f for f in _TS_REQUIRED_FLAGS if f not in helptext]
+    needed = list(_TS_REQUIRED_FLAGS)
+    if cfg is not None:
+        v = str(cfg.get("pathogen.virus", default="ncov") or "ncov").strip()
+        t = _ids.resolve_strain_tag(
+            cfg.get("pathogen.strain_tag", default="EHip"),
+            abm_type=_abm.platform(cfg),
+        )
+        if v != "ncov" and "--virus" not in needed:
+            needed.append("--virus")
+        if t != "EHip" and "--strain_tag" not in needed:
+            needed.append("--strain_tag")
+
+    stale = [f for f in needed if f not in helptext]
     if stale:
         print(f"  [MISS] {label:28s} too old: no {', '.join(stale)}")
         print("         cd /path/to/TwinSampler && git pull && pip install -e .")
@@ -2836,17 +2992,28 @@ def _report_twinsampler() -> None:
 
 
 def _report_nextstrain(cfg) -> None:
-    """Report the external Nextstrain dependency: the checkout and the CLI.
-
-    Diagnosed rather than assumed. "It is on PATH" is fine as an interface
-    decision, but a silent assumption turns into a confusing failure hours
-    into a run, so `status` says which of the three states you are in.
-    """
+    """Report Stage 04 phylodynamic dependencies (`generic_augur` or `workflow_repo`)."""
     import shutil
     import subprocess
+    from .nextstrain_recipes import resolve_pathogen_recipe
+
+    try:
+        rec = resolve_pathogen_recipe(cfg, _REPO_ROOT)
+        print(f"  [okay] {'Stage 04 recipe':28s} {rec.name} ({rec.backend}) -> {rec.recipe_dir}")
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"  [MISS] {'Stage 04 recipe':28s} {exc}")
+        return
+
+    if rec.backend == "generic_augur":
+        aug_bin = str(cfg.get("nextstrain.augur", default="") or "") or shutil.which("augur")
+        if aug_bin and (Path(aug_bin).is_file() or shutil.which(aug_bin)):
+            print(f"  [okay] {'augur CLI':28s} {aug_bin}")
+        else:
+            print(f"  [MISS] {'augur CLI':28s} augur not on PATH (or set nextstrain.augur)")
+        return
 
     ns_dir = str(cfg.get("nextstrain.dir", default="") or "")
-    label = "ncov checkout"
+    label = f"{rec.name} checkout"
     if not ns_dir:
         print(f"  [ -- ] {label:28s} (nextstrain.dir not set)")
     elif not (Path(ns_dir).expanduser() / "Snakefile").is_file():
@@ -2942,7 +3109,7 @@ def cmd_status(args) -> int:
             missing.append((label, nxt.format(state=state, config=cfg_path,
                                               abm_next=abm_next)))
 
-    _report_twinsampler()
+    _report_twinsampler(cfg)
 
     if cfg.get("nextstrain.enabled", default=False):
         _report_nextstrain(cfg)
@@ -3016,28 +3183,52 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_ncov_checkout)
 
     sp = sub.add_parser("nextstrain-config",
-                        help="Render, stage and validate an ncov config for one arm")
+                        help="Render, stage and validate a Nextstrain / Augur config for one arm")
     sp.add_argument("--config", "-c", default="config.yaml")
     sp.add_argument("--build-type", dest="build_type", required=True,
                     choices=["strategy", "all_infections"],
                     help="strategy: one BeyondBaseline recipe (needs --recipe). "
                          "all_infections: the full painted set with the 17k cap.")
     sp.add_argument("--recipe", default=None,
-                    help="recipe id, for --build-type strategy, as printed by "
+                    help="sampling recipe id, for --build-type strategy, as printed by "
                          "`scenarios-recipes` (e.g. 4S__surs)")
+    sp.add_argument("--pathogen-recipe", dest="pathogen_recipe", default=None,
+                    help="override nextstrain.recipe ('ncov', 'h5n1', 'generic_augur', ...)")
+    sp.add_argument("--recipe-dir", dest="recipe_dir", default=None,
+                    help="override nextstrain.recipe_dir (custom multi-file pathogen folder)")
+    sp.add_argument("--backend", default=None, choices=["workflow_repo", "generic_augur"],
+                    help="override nextstrain.backend ('workflow_repo' or 'generic_augur')")
     sp.add_argument("--algo", default=None, help=argparse.SUPPRESS)
-    sp.add_argument("--dir", default=None, help="ncov checkout (default: nextstrain.dir)")
+    sp.add_argument("--dir", default=None, help="staging / workflow checkout directory")
     sp.add_argument("--base", default=None,
-                    help="base config (default: cfg/nextstrain/ncov/base.yaml)")
+                    help="base config override (default: <recipe_dir>/base.yaml)")
     sp.add_argument("--aligned", default=None, help="override the sequences file")
     sp.add_argument("--metadata", default=None, help="override the metadata file")
     sp.add_argument("--scheme", default=None, help="override the subsampling scheme")
     sp.add_argument("--column", default="strain",
                     help="metadata column holding the sequence id (default: strain)")
     sp.add_argument("--ignore-ids", dest="ignore_ids", nargs="+", default=None,
-                    help="ids allowed to have no metadata row (default: "
-                         "cfg/nextstrain/reference_id.txt)")
+                    help="ids allowed to have no metadata row (default: active recipe's "
+                         "reference_id.txt + genetic_painter.reference_fasta)")
     sp.set_defaults(func=cmd_nextstrain_config)
+
+    sp = sub.add_parser("nextstrain-build",
+                        help="Execute one Stage 04 phylodynamic build arm (`generic_augur` or `workflow_repo`)")
+    sp.add_argument("--config", "-c", default="config.yaml")
+    sp.add_argument("--arm", required=True,
+                    help="Arm to build (e.g. '1S__surs' or 'all_infections')")
+    sp.add_argument("--pathogen-recipe", dest="pathogen_recipe", default=None,
+                    help="override nextstrain.recipe")
+    sp.add_argument("--recipe-dir", dest="recipe_dir", default=None,
+                    help="override nextstrain.recipe_dir")
+    sp.add_argument("--backend", default=None, choices=["workflow_repo", "generic_augur"],
+                    help="override nextstrain.backend")
+    sp.add_argument("--dir", default=None, help="override staging / workflow checkout directory")
+    sp.add_argument("--out", default=None, help="override output auspice.json path or Stage 04 root")
+    sp.add_argument("--augur", default=None, help="override augur binary path (for generic_augur)")
+    sp.add_argument("--threads", type=int, default=4, help="threads for tree inference (default: 4)")
+    sp.add_argument("--dry-run", "-n", dest="dry_run", action="store_true")
+    sp.set_defaults(func=cmd_nextstrain_build)
 
     # -- status (start here) ----------------------------------------------
     sp = sub.add_parser("status",
@@ -3076,6 +3267,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="JSON location block; overrides genetic_painter.location")
     sp.add_argument("--reference-location", dest="reference_location", default=None,
                     help="JSON location block for the reference record")
+    sp.add_argument("--virus", default=None,
+                    help="Nextstrain metadata `virus` label (config: pathogen.virus; default 'ncov')")
+    sp.add_argument("--strain-tag", dest="strain_tag", default=None,
+                    help="ABM tag inside `<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>` "
+                         "(config: pathogen.strain_tag; 'auto', 'EHip', 'ESC', ...)")
     sp.add_argument("--threshold-file", dest="threshold_file")
     sp.add_argument("--base-threshold-df", dest="base_threshold_df")
     sp.add_argument("--input-graph-csv", dest="input_graph_csv")

@@ -86,8 +86,17 @@ population:
 
 
 # ---------------------------------------------------------------------------
-# 2. Variant of interest
+# 2. Pathogen & platform identifiers
 # ---------------------------------------------------------------------------
+pathogen:
+  # Nextstrain metadata `virus` column written identically by `genetic_painter`
+  # and TwinSampler's `simulate_linelist` (e.g. "ncov", "avian-flu", "rsv").
+  virus: "ncov"
+  # Platform tag inside `<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>`.
+  # "auto" resolves to "EHip" when abm.type is "epihiper" and "ESC" when
+  # abm.type is "escape"; may also be set to an explicit token ("EHip", "ESC").
+  strain_tag: "auto"
+
 variant:
   pango: "B.1.617.2"          # Delta
   label: "delta"
@@ -575,15 +584,29 @@ sampling:
 nextstrain:
   enabled: false
 
-  # The ncov checkout this project builds in. Nothing to set: by default it
-  # is cloned into the project's results on first use (`phylogas run` does it,
-  # or `phylogas ncov-checkout`), from `repo` at the pinned commit `ref`.
-  #
-  # Each project gets its own checkout because ncov writes
-  # results/combined_* at fixed paths shared by every build in a checkout --
-  # two projects (states) building in one checkout at once corrupt each
-  # other's inputs. The clock benchmark reads the build's results/, so the
-  # checkout stays until you delete the project's results.
+  # Multi-file pathogen recipe selection.
+  #   recipe     : bundled recipe folder under cfg/nextstrain/<recipe>/
+  #                ("ncov" [default], "h5n1", or "generic_augur")
+  #   recipe_dir : optional path to ANY user-landed multi-file pathogen recipe
+  #                folder (overrides `cfg/nextstrain/<recipe>/`). Every asset
+  #                landed in that folder is staged automatically into `_shared/`.
+  #   backend    : optional override ("workflow_repo" | "generic_augur"); defaults
+  #                to the active recipe's `recipe.yaml` setting.
+  recipe: "ncov"
+  recipe_dir: ""
+  backend: ""
+  # Optional subset of context strain IDs to stage when a recipe folder provides
+  # a multi-strain `references_sequences.fasta` + `references_metadata.tsv` library.
+  # When a recipe omits `references_*` (as `generic_augur` and `h5n1` do by
+  # default), a 1-record reference bundle is synthesized automatically from
+  # `genetic_painter.reference_fasta` and `genetic_painter.reference_location`.
+  context_ids: []
+  root_id: ""
+
+  # The workflow checkout this project builds in (used when backend == "workflow_repo").
+  # Nothing to set: by default it is cloned into the project's results on first
+  # use (`phylogas run` does it, or `phylogas ncov-checkout`), from `repo` at
+  # the pinned commit `ref`. Ignored when backend == "generic_augur".
   dir: "{results_dir}/ncov"
   repo: "https://github.com/nextstrain/ncov.git"
   # Pinned so every project and every rerun builds with the same ncov.

@@ -154,6 +154,10 @@ def getClas():
     parser.add_argument("--add_metadata", default=None, type=str, dest="add_metadata", required=False, help="the columns (comma-delimited) from the persontrait_file to include in the metadata output")
     parser.add_argument("--location", default='{"country":"USA","division":"Virginia","divisionAbbr":"VA","region":"North America"}', type=str, dest="location", required=False, help="the location data for the infection record")
     parser.add_argument("--reference_location", default='{"country":"China","division":"Wuhan","divisionAbbr":"Hu","region":"Asia","date":"2019-12-26"}', type=str, dest="reference_location", required=False, help="the location data for the reference infection record")
+    parser.add_argument("--virus", default="ncov", type=str, dest="virus", required=False,
+                        help="Nextstrain metadata `virus` label written to painted metadata TSV (default: ncov)")
+    parser.add_argument("--strain_tag", "--strain-tag", default="EHip", type=str, dest="strain_tag", required=False,
+                        help="ABM platform tag inside `<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>` (default: EHip)")
     
     # START ADDED ARGUMENTS FOR RATE LIMITING
     parser.add_argument("--linelist_filter", "--linelist-filter", dest="linelist_filter",
@@ -765,9 +769,12 @@ def _read_filter_keys(path):
     vals = df[col].dropna().astype(str).str.strip()
     infection_ids, pids = set(), set()
     if col == "strain":
-        # USA/VA-EHip-{pid}.{tick}/{year}
+        # <country>/<divAbbr>-<tag>-{pid}.{tick}/{year}
         for v in vals:
-            if "EHip-" in v:
+            parsed = _ids.parse_alias_from_strain(v)
+            if parsed is not None:
+                infection_ids.add(parsed)
+            elif "EHip-" in v:
                 infection_ids.add(v.split("EHip-")[1].rsplit("/", 1)[0])
     elif col in ("alias_pid", "infection_id"):
         for v in vals:
@@ -986,7 +993,7 @@ def generate_sequences(args):
         region_ref=ref_location_dict['region']
         date_ref=ref_location_dict['date']
         # f"{division_ref}-{divisionAbbr_ref}-1/{date_ref.split('-')[0]}""
-        infection.fromEpihiper("ncov", region_ref, country_ref, division_ref, division_ref, date_ref, align_ref[0].id)
+        infection.fromEpihiper(args.virus, region_ref, country_ref, division_ref, division_ref, date_ref, align_ref[0].id)
 
         aug_metadata_dict_ref = {} # Initialize for reference
         if augment_metadata:
@@ -1380,6 +1387,8 @@ def generate_sequences(args):
             output_sets,
             line_keys,
             args.compression_type,
+            virus=args.virus,
+            strain_tag=args.strain_tag,
         )
         loop_counter += 1
         if loop_counter % progress_interval == 0:
@@ -1459,6 +1468,8 @@ def create_infection_record(
     output_sets,
     line_keys,
     compression_type,
+    virus="ncov",
+    strain_tag="EHip",
 ):
     # 'S1' arrays convert via tobytes() in ~2.7 us; the old
     # "".join(sequence.tolist()) path on '<U1' took ~486 us per record.
@@ -1466,10 +1477,12 @@ def create_infection_record(
         new_seq_str = sequence.tobytes().decode('ascii')
     else:
         new_seq_str = "".join(sequence.tolist())
-    cur_strain_id = _ids.strain_id_from_alias(country, divisionAbbr, infection_id, date_year)
+    cur_strain_id = _ids.strain_id_from_alias(
+        country, divisionAbbr, infection_id, date_year, tag=strain_tag
+    )
     infection = InfectionRecord()
     infection.fromEpihiper(
-        "ncov",
+        virus,
         region,
         country,
         division,

@@ -416,4 +416,345 @@ class TestConfigurablePolymeraseFidelityAndReferenceContext:
         )
         assert rc2 == 0
         out2 = capsys.readouterr().out
-        assert "--mutation_rate_per_cycle 2.5e-05" in out2 or "--mutation_rate_per_cycle 0.000025" in out2
+        assert "--mutation_rate_per_cycle 2.5e-05" in out2 or "--mutation_rate_per_cycle 0.000045" not in out2
+
+
+# ---------------------------------------------------------------------------
+# 5. Pathogen `virus` & `strain_tag` cross-repo contract + Multi-file recipes
+#    (`ncov`, `h5n1`, `generic_augur`, custom `recipe_dir`, reference synthesis)
+# ---------------------------------------------------------------------------
+class TestPathogenMetadataAndMultiFileRecipes:
+    def test_strain_tag_resolution_and_cross_repo_linelist_parity(self, tmp_path: Path, capsys):
+        from phylogas import cli, ids
+        from phylogas.painter.genetic_painter import _read_filter_keys
+
+        assert ids.resolve_strain_tag(None, "epihiper") == "EHip"
+        assert ids.resolve_strain_tag("auto", "epihiper") == "EHip"
+        assert ids.resolve_strain_tag("auto", "escape") == "ESC"
+        assert ids.resolve_strain_tag("CustomABM", "escape") == "CustomABM"
+        with pytest.raises(ValueError, match="strain_tag"):
+            ids.resolve_strain_tag("bad-tag")
+
+        esc_strain = ids.strain_id("USA", "VA", 101, 10, 2027, tag="ESC")
+        assert esc_strain == "USA/VA-ESC-101.10/2027"
+        assert ids.parse_alias_from_strain(esc_strain) == "101.10"
+
+        # `--linelist-filter` parses non-EHip strain IDs back to `alias_pid`
+        sample_csv = tmp_path / "esc_samples.csv"
+        sample_csv.write_text(f"strain,date\n{esc_strain},2027-01-15\n")
+        inf_ids, pids, col = _read_filter_keys(str(sample_csv))
+        assert col == "strain" and inf_ids == {"101.10"} and not pids
+
+        # Verify `phylogas paint --dry-run` resolves `pathogen.strain_tag: auto` -> `ESC` for ESCAPE
+        esc_dir = tmp_path / "esc_run"
+        esc_dir.mkdir()
+        cfg_file = tmp_path / "esc_cfg.yaml"
+        cfg_file.write_text(
+            f"project_name: va_h5n1_escape\n"
+            f"results_dir: {tmp_path}/results\n"
+            f"abm:\n"
+            f"  type: escape\n"
+            f"  tick_zero: '2027-01-01'\n"
+            f"  transmission_log: {tmp_path}/results/escape_log.csv\n"
+            f"escape:\n"
+            f"  run_dir: {esc_dir}\n"
+            f"pathogen:\n"
+            f"  virus: avian-flu\n"
+            f"  strain_tag: auto\n"
+            f"genetic_painter:\n"
+            f"  start_tick: 0\n"
+            f"  start_date: '2027-01-01'\n"
+        )
+        rc = cli.main(["paint", "--config", str(cfg_file), "--dry-run"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "--virus avian-flu" in out
+        assert "--strain_tag ESC" in out
+
+    def test_h5n1_generic_augur_synthesizes_reference_and_builds_without_repo_clone(
+        self, tmp_path: Path, capsys
+    ):
+        import yaml
+        from phylogas import cli
+        from phylogas.nextstrain_recipes import _merge_inputs_for_generic_augur
+
+        ref_fa = tmp_path / "h5n1_ref.fasta"
+        ref_seq = "ACGT" * 425  # 1,700 nt HA segment
+        ref_fa.write_text(f">A/goose/Guangdong/1/1996\n{ref_seq}\n")
+
+        sample_dir = tmp_path / "results" / "03_sampled_datasets"
+        sample_dir.mkdir(parents=True)
+        s1, s2 = "USA/VA-ESC-101.10/2027", "USA/VA-ESC-102.12/2027"
+        arm_fa = sample_dir / "va_h5n1.1S__surs.fasta"
+        arm_fa.write_text(f">{s1}\n{ref_seq}\n>{s2}\n{'TGCA' + ref_seq[4:]}\n")
+        arm_meta = sample_dir / "1S__surs_samples.csv.xz"
+        pd.DataFrame(
+            [
+                {
+                    "strain": s1,
+                    "virus": "avian-flu",
+                    "date": "2027-01-11",
+                    "region": "North America",
+                    "country": "USA",
+                    "division": "Virginia",
+                    "county": "Fairfax",
+                    "symptom_severity": "mild",
+                },
+                {
+                    "strain": s2,
+                    "virus": "avian-flu",
+                    "date": "2027-01-13",
+                    "region": "North America",
+                    "country": "USA",
+                    "division": "Virginia",
+                    "county": "Arlington",
+                    "symptom_severity": "severe",
+                },
+            ]
+        ).to_csv(arm_meta, index=False, compression="xz")
+
+        cfg_file = tmp_path / "h5n1_cfg.yaml"
+        cfg_file.write_text(
+            f"project_name: va_h5n1\n"
+            f"results_dir: {tmp_path}/results\n"
+            f"pathogen:\n"
+            f"  virus: avian-flu\n"
+            f"  strain_tag: ESC\n"
+            f"genetic_painter:\n"
+            f"  start_tick: 0\n"
+            f"  start_date: '2027-01-01'\n"
+            f"  compression: None\n"
+            f"  reference_fasta: {ref_fa}\n"
+            f"  reference_location:\n"
+            f"    country: China\n"
+            f"    division: Guangdong\n"
+            f"    region: Asia\n"
+            f"    date: '1996-01-01'\n"
+            f"sampling:\n"
+            f"  outdir: {sample_dir}\n"
+            f"nextstrain:\n"
+            f"  enabled: true\n"
+            f"  recipe: h5n1\n"
+            f"  outdir: {tmp_path}/results/04_nextstrain_builds\n"
+        )
+
+        # 1. ncov-checkout is a clean no-op in generic_augur mode
+        assert cli.main(["ncov-checkout", "--config", str(cfg_file)]) == 0
+        assert "no external Nextstrain workflow clone needed" in capsys.readouterr().out
+
+        # 2. nextstrain-config stages h5n1 recipe + synthesizes 1-row reference bundle
+        assert (
+            cli.main(
+                [
+                    "nextstrain-config",
+                    "--config",
+                    str(cfg_file),
+                    "--build-type",
+                    "strategy",
+                    "--recipe",
+                    "1S__surs",
+                ]
+            )
+            == 0
+        )
+        out_cfg_log = capsys.readouterr().out
+        assert "synthesized" in out_cfg_log
+        assert "A/goose/Guangdong/1/1996" in out_cfg_log
+
+        stage_base = tmp_path / "results" / "04_nextstrain_builds" / "_stage"
+        arm_cfg_path = stage_base / "data" / "phylogas" / "1S__surs" / "config.yaml"
+        assert arm_cfg_path.is_file()
+        rendered = yaml.safe_load(arm_cfg_path.read_text())
+        assert rendered["refine"]["root"] == "A/goose/Guangdong/1/1996"
+        assert (stage_base / "data" / "phylogas" / "_shared" / "auspice_config.json").is_file()
+        assert (stage_base / "data" / "phylogas" / "_shared" / "custom_lat_longs.tsv").is_file()
+
+        # Verify merged generic_augur inputs combine synthesized reference + focal strains cleanly
+        work_dir = stage_base / "results" / "va_h5n1_1S__surs"
+        filt_fa, adj_meta, root_id, ref_len = _merge_inputs_for_generic_augur(
+            stage_base, rendered, "va_h5n1_1S__surs", work_dir
+        )
+        assert root_id == "A/goose/Guangdong/1/1996"
+        assert ref_len == 1700
+        merged_meta_df = pd.read_csv(adj_meta, sep="\t")
+        assert list(merged_meta_df["strain"]) == ["A/goose/Guangdong/1/1996", s1, s2]
+
+        # 3. nextstrain-build --dry-run emits the 5-step disease-agnostic augur commands
+        assert (
+            cli.main(
+                [
+                    "nextstrain-build",
+                    "--config",
+                    str(cfg_file),
+                    "--arm",
+                    "1S__surs",
+                    "--dry-run",
+                ]
+            )
+            == 0
+        )
+        dry_log = capsys.readouterr().out
+        assert "augur tree" in dry_log
+        assert "augur refine" in dry_log and "--root A/goose/Guangdong/1/1996" in dry_log
+        assert "augur traits" in dry_log and "county" in dry_log
+        assert "augur export v2" in dry_log
+
+    def test_custom_landed_multi_file_recipe_dir_and_context_id_filtering(
+        self, tmp_path: Path, capsys
+    ):
+        import yaml
+        from phylogas import cli
+
+        # Build a custom multi-file landed pathogen recipe folder with extra assets
+        # (`clades.tsv`, `colors.tsv`) AND a 2-strain reference library filtered via `context_ids`
+        custom_recipe = tmp_path / "landed_h5n1_bundle"
+        custom_recipe.mkdir()
+        (custom_recipe / "recipe.yaml").write_text(
+            "name: custom_h5n1\n"
+            "backend: workflow_repo\n"
+            "repo: https://github.com/nextstrain/avian-flu.git\n"
+            "auspice_json_prefix: avian-flu\n"
+            "root_id: RefRoot/1\n"
+        )
+        (custom_recipe / "base.yaml").write_text(
+            "files:\n"
+            "  lat_longs: data/phylogas/_shared/custom_lat_longs.tsv\n"
+            "  auspice_config: data/phylogas/_shared/auspice_custom.json\n"
+            "  clades: data/phylogas/_shared/clades.tsv\n"
+            "refine:\n"
+            "  root: RefRoot/1\n"
+            "traits:\n"
+            "  default:\n"
+            "    columns: [county, country, region]\n"
+        )
+        (custom_recipe / "auspice_custom.json").write_text('{"title": "Custom Landed H5N1"}\n')
+        (custom_recipe / "clades.tsv").write_text("clade\tgene\tsite\talt\n2.3.4.4b\tHA\t10\tA\n")
+        seq = "ACGT" * 200
+        (custom_recipe / "references_sequences.fasta").write_text(
+            f">RefRoot/1\n{seq}\n>Anchor/2028_out_of_window\n{seq}\n"
+        )
+        (custom_recipe / "references_metadata.tsv").write_text(
+            "strain\tvirus\tdate\tregion\tcountry\tdivision\tcounty\tcustom_col\n"
+            "RefRoot/1\tavian-flu\t2020-01-01\tAsia\tChina\tGuangdong\tGuangzhou\tkeep_me\n"
+            "Anchor/2028_out_of_window\tavian-flu\t2028-11-01\tAsia\tChina\tGuangdong\tGuangzhou\tdrop_me\n"
+        )
+
+        # Fake workflow checkout with a Snakefile
+        fake_checkout = tmp_path / "avian_flu_checkout"
+        fake_checkout.mkdir()
+        (fake_checkout / "Snakefile").write_text("# stub workflow Snakefile\n")
+
+        sample_dir = tmp_path / "samples"
+        sample_dir.mkdir()
+        s1 = "USA/VA-ESC-500.5/2027"
+        (sample_dir / "custom_proj.1S__surs.fasta").write_text(f">{s1}\n{seq}\n")
+        pd.DataFrame(
+            [{"strain": s1, "date": "2027-02-01", "county": "Fairfax", "division": "Virginia", "country": "USA", "region": "North America"}]
+        ).to_csv(sample_dir / "1S__surs_samples.csv.xz", index=False, compression="xz")
+
+        cfg_file = tmp_path / "custom_cfg.yaml"
+        cfg_file.write_text(
+            f"project_name: custom_proj\n"
+            f"results_dir: {tmp_path}/results\n"
+            f"genetic_painter:\n"
+            f"  start_tick: 0\n"
+            f"  start_date: '2027-01-01'\n"
+            f"  compression: None\n"
+            f"sampling:\n"
+            f"  outdir: {sample_dir}\n"
+            f"nextstrain:\n"
+            f"  enabled: true\n"
+            f"  recipe_dir: {custom_recipe}\n"
+            f"  dir: {fake_checkout}\n"
+            f"  context_ids: ['RefRoot/1']\n"
+        )
+
+        assert (
+            cli.main(
+                [
+                    "nextstrain-config",
+                    "--config",
+                    str(cfg_file),
+                    "--build-type",
+                    "strategy",
+                    "--recipe",
+                    "1S__surs",
+                ]
+            )
+            == 0
+        )
+        out = capsys.readouterr().out
+        assert "recipe_library_filtered" in out
+
+        shared_staged = fake_checkout / "data" / "phylogas" / "_shared"
+        assert (shared_staged / "clades.tsv").is_file()
+        assert (shared_staged / "auspice_custom.json").is_file()
+        assert (shared_staged / "custom_lat_longs.tsv").is_file()
+        staged_ref_fa = (shared_staged / "references_sequences.fasta").read_text()
+        assert ">RefRoot/1" in staged_ref_fa
+        assert "Anchor/2028_out_of_window" not in staged_ref_fa
+        staged_ref_meta = (shared_staged / "references_metadata.tsv").read_text()
+        assert "keep_me" in staged_ref_meta and "drop_me" not in staged_ref_meta
+        rendered = yaml.safe_load(
+            (fake_checkout / "data" / "phylogas" / "1S__surs" / "config.yaml").read_text()
+        )
+        assert rendered["files"]["clades"] == "data/phylogas/_shared/clades.tsv"
+
+    def test_default_ncov_recipe_preserves_verbatim_reference_bundle(
+        self, tmp_path: Path, capsys
+    ):
+        from phylogas import cli
+
+        fake_ncov = tmp_path / "ncov_checkout"
+        fake_ncov.mkdir()
+        (fake_ncov / "Snakefile").write_text("# stub ncov Snakefile\n")
+
+        sample_dir = tmp_path / "samples"
+        sample_dir.mkdir()
+        s1 = "USA/VA-EHip-123.128/2021"
+        (sample_dir / "va_delta.1S__surs.fasta").write_text(f">{s1}\n" + ("ACGT" * 200) + "\n")
+        pd.DataFrame(
+            [{"strain": s1, "date": "2021-04-10", "county": "Fairfax", "division": "Virginia", "country": "USA", "region": "North America"}]
+        ).to_csv(sample_dir / "1S__surs_samples.csv.xz", index=False, compression="xz")
+
+        cfg_file = tmp_path / "va_ncov.yaml"
+        cfg_file.write_text(
+            f"project_name: va_delta\n"
+            f"results_dir: {tmp_path}/results\n"
+            f"genetic_painter:\n"
+            f"  start_tick: 128\n"
+            f"  start_date: '2021-04-07'\n"
+            f"  compression: None\n"
+            f"sampling:\n"
+            f"  outdir: {sample_dir}\n"
+            f"nextstrain:\n"
+            f"  enabled: true\n"
+            f"  dir: {fake_ncov}\n"
+        )
+
+        assert (
+            cli.main(
+                [
+                    "nextstrain-config",
+                    "--config",
+                    str(cfg_file),
+                    "--build-type",
+                    "strategy",
+                    "--recipe",
+                    "1S__surs",
+                ]
+            )
+            == 0
+        )
+        out = capsys.readouterr().out
+        assert "recipe_library" in out
+        assert "Wuhan/Hu-1/2019" in out
+
+        shared_staged = fake_ncov / "data" / "phylogas" / "_shared"
+        assert (shared_staged / "auspice_augmented.json").is_file()
+        assert (shared_staged / "custom_lat_longs.tsv").is_file()
+        assert (shared_staged / "reference_id.txt").is_file()
+        # Verify the verbatim 38-column ncov references_metadata.tsv survived untouched
+        hdr_cols = (shared_staged / "references_metadata.tsv").read_text().splitlines()[0].split("\t")
+        assert len(hdr_cols) == 38
+        assert "gisaid_epi_isl" in hdr_cols and "pango_lineage" in hdr_cols

@@ -96,8 +96,16 @@ population:
 
 
 # ---------------------------------------------------------------------------
-# 2. Variant of interest
+# 2. Pathogen & platform identifiers
 # ---------------------------------------------------------------------------
+pathogen:
+  # Metadata `virus` column written to both painted metadata and TwinSampler
+  # line lists (set to e.g. "avian-flu" when painting H5N1 / GoatFlu genomes).
+  virus: "ncov"
+  # "auto" -> "ESC" because abm.type is "escape" (producing strain IDs such as
+  # USA/VA-ESC-1001.10/2027 across both genetic_painter and TwinSampler).
+  strain_tag: "auto"
+
 variant:
   pango: "B.1.617.2"          # Delta
   label: "delta"
@@ -526,15 +534,16 @@ sampling:
 nextstrain:
   enabled: true
 
-  # The ncov checkout this project builds in. Nothing to set: by default it
-  # is cloned into the project's results on first use (`phylogas run` does it,
-  # or `phylogas ncov-checkout`), from `repo` at the pinned commit `ref`.
-  #
-  # Each project gets its own checkout because ncov writes
-  # results/combined_* at fixed paths shared by every build in a checkout --
-  # two projects (states) building in one checkout at once corrupt each
-  # other's inputs. The clock benchmark reads the build's results/, so the
-  # checkout stays until you delete the project's results.
+  # Bundled pathogen recipe ("ncov", "h5n1", or "generic_augur"), or point
+  # `recipe_dir` at a custom multi-file pathogen folder. Switch `recipe: "h5n1"`
+  # (or `"generic_augur"`) when painting non-COVID genomes onto ESCAPE.
+  recipe: "ncov"
+  recipe_dir: ""
+  backend: ""
+  context_ids: []
+  root_id: ""
+
+  # The workflow checkout this project builds in (when backend == "workflow_repo").
   dir: "{results_dir}/ncov"
   repo: "https://github.com/nextstrain/ncov.git"
   # Pinned so every project and every rerun builds with the same ncov.

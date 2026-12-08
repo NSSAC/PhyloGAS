@@ -1,0 +1,43 @@
+# =========================================================================
+# PhyloGAS base configuration for Avian Influenza A (H5N1)
+# =========================================================================
+files:
+  lat_longs: "data/phylogas/_shared/custom_lat_longs.tsv"
+  auspice_config: "data/phylogas/_shared/auspice_config.json"
+
+filter:
+  # Works across single-segment HA (~1.7 kb) or concatenated 8-segment (~13.6 kb)
+  # alignments by scaling off the reference FASTA length unless min_length is set.
+  min_length_fraction: 0.85
+
+tree:
+  method: "iqtree"
+  substitution_model: "GTR"
+
+refine:
+  coalescent: "opt"
+  date_inference: "marginal"
+  clock_filter_iqd: 4
+  divergence_unit: "mutations"
+  # Typical H5N1 HA substitution rate sits near ~3e-3 to 5e-3 subs/site/year
+  # (whole-genome average ~2e-3 to 3.5e-3). Left null by default so TreeTime
+  # infers the rate directly from the simulated epidemic window; pin a float
+  # here when matching an operational Nextstrain avian-flu prior.
+  clock_rate: null
+  clock_std_dev: null
+
+traits:
+  default:
+    columns: ["county", "country", "region"]
+    sampling_bias_correction: 2.5
+
+subsampling:
+  strategy_focal_context:
+    focal:
+      query: "--query \"(division == '{division}')\""
+    context:
+      max_sequences: 50
+      query: "--query \"(division != '{division}')\""
+  country_17k:
+    country:
+      max_sequences: 17000

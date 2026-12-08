@@ -1,0 +1,18 @@
+# =========================================================================
+# Bundled Nextstrain pathogen recipe manifest: Avian Influenza (H5N1)
+# =========================================================================
+# Defaults to `backend: generic_augur` so single-segment (e.g. HA ~1.7 kb) or
+# concatenated whole-genome (~13.6 kb) H5N1 simulations build immediately
+# without requiring an external repo checkout.
+#
+# To drive an upstream `nextstrain/avian-flu` Snakefile checkout instead
+# (e.g. after landing custom `clades.tsv`, `reference.gb`, or segment rules
+# in this folder or in a custom `nextstrain.recipe_dir`), switch `backend`
+# below (or set `nextstrain.backend: "workflow_repo"` in config.yaml).
+name: h5n1
+description: "Avian Influenza A (H5N1) phylodynamic recipe"
+backend: generic_augur
+repo: "https://github.com/nextstrain/avian-flu.git"
+auspice_json_prefix: "avian-flu"
+default_virus: "avian-flu"
+base_config: "base.yaml"

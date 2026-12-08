@@ -1,0 +1,16 @@
+# =========================================================================
+# Bundled Nextstrain pathogen recipe manifest: Disease-agnostic Augur build
+# =========================================================================
+# Runs a self-contained 5-step augur pipeline (filter -> tree -> refine ->
+# traits -> ancestral/export v2) directly in the project's Stage 04 folder
+# without cloning an external Nextstrain pathogen repository.
+#
+# Reference root sequence + metadata are auto-synthesized from
+# `genetic_painter.reference_fasta` + `genetic_painter.reference_location`
+# unless `references_sequences.fasta` and `references_metadata.tsv` are
+# explicitly landed in the recipe directory.
+name: generic_augur
+description: "Self-contained pathogen-agnostic Augur + TreeTime + Mugration pipeline"
+backend: generic_augur
+auspice_json_prefix: "phylogas"
+base_config: "base.yaml"
