@@ -167,6 +167,12 @@ def getClas():
                              "this flag a single unrestricted output is written, as before.")
     parser.add_argument("--rate_limit", action="store_true", default=False, dest="rate_limit",
                         help="Enable rate-limiting of mutations based on within-host dynamics and iSNV paper.")
+    parser.add_argument("--mutation_rate_per_cycle", "--mutation-rate-per-cycle",
+                        type=float, default=None, dest="mutation_rate_per_cycle",
+                        help="Per-site, per-replication-cycle polymerase substitution rate for "
+                             "--rate_limit (e.g. ~3.40e-6 for ExoN-proofread SARS-CoV-2; "
+                             "~2e-5 to 1e-4 for non-proofreading RNA viruses like Influenza A). "
+                             "Unset keeps the model default (3.40e-6).")
     parser.add_argument("--initial_viral_load", type=float, default=10.0, dest="initial_viral_load",
                         help="Initial viral load for rate-limiting model (relevant if --rate_limit is used).")
     parser.add_argument("--peak_viral_load", type=float, default=None, dest="peak_viral_load",
@@ -228,6 +234,8 @@ def getClas():
             
     if args.rate_limit and args.initial_viral_load <= 0:
         parser.error("--initial_viral_load must be positive if --rate_limit is used.")
+    if args.rate_limit and args.mutation_rate_per_cycle is not None and args.mutation_rate_per_cycle <= 0:
+        parser.error("--mutation_rate_per_cycle must be positive if --rate_limit is used.")
 
     return args
 
@@ -1254,7 +1262,8 @@ def generate_sequences(args):
             min_burst_size=args.min_burst_size,
             max_burst_size=args.max_burst_size,
             median_burst_size=args.median_burst_size,
-            burst_sigma=args.burst_sigma)
+            burst_sigma=args.burst_sigma,
+            mutation_rate_per_cycle=args.mutation_rate_per_cycle)
         _m = mutational_model
         if _m.burst_distribution == "lognormal":
             _burst = (f"lognormal(median={_m.median_burst_size:g},"
@@ -1263,7 +1272,8 @@ def generate_sequences(args):
             _burst = f"exponential(mean={_m.mean_burst_size:g})"
         else:
             _burst = "uniform"
-        print(f"  rate-limited model: initial={_m.initial_viral_load:g} "
+        print(f"  rate-limited model: mu_cycle={_m.mutation_rate_per_cycle:g} "
+              f"initial={_m.initial_viral_load:g} "
               f"peak={_m.peak_viral_load:g} "
               f"early_threshold={_m.rt_early_population_threshold:g} "
               f"burst={_burst} in [{_m.min_burst_size},{_m.max_burst_size}]",

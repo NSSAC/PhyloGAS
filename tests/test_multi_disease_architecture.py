@@ -327,3 +327,93 @@ class TestDiseaseAgnosticOutbreakPrep:
         methods = {r["method"] for r in scores}
         assert "MicrobeTrace_1SNP" in methods
         assert "Nextstrain_IQTREE_TreeTime" in methods
+
+
+# ---------------------------------------------------------------------------
+# 4. Configurable polymerase fidelity (`genetic_painter.mutation_rate_per_cycle`)
+#    & automatic non-COVID reference context exemption
+# ---------------------------------------------------------------------------
+class TestConfigurablePolymeraseFidelityAndReferenceContext:
+    def test_rate_limited_model_honors_mutation_rate_per_cycle(self):
+        import numpy as np
+        from phylogas.painter.mutational_models.rate_limited import RateLimitedMutationalModel
+
+        n_sites = 1000
+        thresholds = np.zeros(n_sites, dtype=np.float64)
+        letters = np.array(["A", "C", "G", "T"])
+        prob_matrix = np.full((4, n_sites), 0.25, dtype=np.float64)
+
+        default_model = RateLimitedMutationalModel(
+            initial_viral_load=2.0,
+            thresholds=thresholds,
+            prob_matrix=prob_matrix,
+            letters_to_use=letters,
+        )
+        assert default_model.mutation_rate_per_cycle == pytest.approx(3.40e-6)
+        bs_default = default_model.burst_summary(n=5_000)
+        assert bs_default["mutation_rate_per_cycle"] == pytest.approx(3.40e-6)
+
+        flu_model = RateLimitedMutationalModel(
+            initial_viral_load=2.0,
+            thresholds=thresholds,
+            prob_matrix=prob_matrix,
+            letters_to_use=letters,
+            mutation_rate_per_cycle=3.40e-5,  # 10x coronavirus error rate
+        )
+        assert flu_model.mutation_rate_per_cycle == pytest.approx(3.40e-5)
+        bs_flu = flu_model.burst_summary(n=5_000)
+        assert bs_flu["lambda_per_transmission"] == pytest.approx(
+            10.0 * bs_default["lambda_per_transmission"]
+        )
+
+        with pytest.raises(ValueError, match="mutation_rate_per_cycle"):
+            RateLimitedMutationalModel(
+                initial_viral_load=2.0,
+                thresholds=thresholds,
+                prob_matrix=prob_matrix,
+                letters_to_use=letters,
+                mutation_rate_per_cycle=0.0,
+            )
+
+    def test_cli_paint_wires_mutation_rate_and_context_ids_auto_exempt_reference(
+        self, tmp_path: Path, capsys
+    ):
+        from phylogas import cli
+        from phylogas.config import Config
+
+        ref_fa = tmp_path / "h5n1_ref.fasta"
+        ref_fa.write_text(">A/goose/Guangdong/1/1996\n" + ("ACGT" * 200) + "\n")
+        cfg_file = tmp_path / "cfg.yaml"
+        cfg_file.write_text(
+            f"project_name: h5n1_test\n"
+            f"results_dir: {tmp_path}/results\n"
+            f"genetic_painter:\n"
+            f"  start_tick: 0\n"
+            f"  start_date: '2027-01-01'\n"
+            f"  reference_fasta: {ref_fa}\n"
+            f"  mutation_model: rate_limit\n"
+            f"  mutation_rate_per_cycle: 4.5e-5\n"
+        )
+
+        cfg = Config.load(cfg_file)
+        ctx = cli._context_ids(cfg=cfg)
+        assert "A/goose/Guangdong/1/1996" in ctx
+
+        rc = cli.main(["paint", "--config", str(cfg_file), "--dry-run"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "--mutation_rate_per_cycle 4.5e-05" in out or "--mutation_rate_per_cycle 0.000045" in out
+
+        rc2 = cli.main(
+            [
+                "paint",
+                "--config",
+                str(cfg_file),
+                "--mutation-rate-per-cycle",
+                "2.5e-5",
+                "--dry-run",
+            ]
+        )
+        assert rc2 == 0
+        out2 = capsys.readouterr().out
+        assert "--mutation_rate_per_cycle 2.5e-05" in out2 or "--mutation_rate_per_cycle 0.000025" in out2

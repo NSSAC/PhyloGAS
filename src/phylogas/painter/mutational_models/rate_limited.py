@@ -8,6 +8,10 @@ class RateLimitedMutationalModel(_MutationalModel):
     name = 'rate_limited'
 
     # --- Rate Limiting constants ---
+    # Per-site, per-replication-cycle polymerase substitution rate.
+    # 3.40e-6 reflects ExoN-proofread coronavirus replication (SARS-CoV-2);
+    # override via `genetic_painter.mutation_rate_per_cycle` for non-proofreading
+    # RNA viruses (e.g. Influenza A RdRp ~2e-5 to 1e-4) or dsDNA viruses (~1e-7).
     mutation_rate_per_cycle = 3.40e-6
     # Peak within-host virion count. The class default is the original
     # placeholder; pass peak_viral_load to override it from config.
@@ -108,10 +112,18 @@ class RateLimitedMutationalModel(_MutationalModel):
                  peak_viral_load=None, rt_early_population_threshold=None,
                  burst_distribution=None, mean_burst_size=None,
                  min_burst_size=None, max_burst_size=None,
-                 median_burst_size=None, burst_sigma=None):
+                 median_burst_size=None, burst_sigma=None,
+                 mutation_rate_per_cycle=None):
         self.initial_viral_load = initial_viral_load
         # Instance attributes shadow the class defaults when supplied, so an
         # unset config keeps the historical behaviour exactly.
+        if mutation_rate_per_cycle is not None:
+            mu_c = float(mutation_rate_per_cycle)
+            if mu_c <= 0 or not math.isfinite(mu_c):
+                raise ValueError(
+                    f"mutation_rate_per_cycle must be finite and positive, got {mutation_rate_per_cycle!r}"
+                )
+            self.mutation_rate_per_cycle = mu_c
         if peak_viral_load is not None:
             self.peak_viral_load = float(peak_viral_load)
         if rt_early_population_threshold is not None:
@@ -285,6 +297,7 @@ class RateLimitedMutationalModel(_MutationalModel):
         ec = float(cycles.mean())
         return {
             "distribution": self.burst_distribution,
+            "mutation_rate_per_cycle": float(self.mutation_rate_per_cycle),
             "mean_w": float(w.mean()),
             "median_w": float(np.median(w)),
             "expected_cycles": ec,

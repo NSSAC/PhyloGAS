@@ -155,6 +155,8 @@ def cmd_paint(args) -> int:
         ("--initial_viral_load", pick(gp + "initial_viral_load", args.initial_viral_load)),
         # Optional: unset leaves the mutational model's own defaults in place,
         # so an existing config keeps producing the same genomes.
+        ("--mutation_rate_per_cycle",
+         pick(gp + "mutation_rate_per_cycle", getattr(args, "mutation_rate_per_cycle", None))),
         ("--peak_viral_load", pick(gp + "peak_viral_load", None)),
         ("--rt_early_population_threshold",
          pick(gp + "rt_early_population_threshold", None)),
@@ -215,7 +217,7 @@ def cmd_train(args) -> int:
         "input_graph_csv", "output_prefix", "start_date", "start_tick", "num_ticks",
         "reference", "compression", "compression_level", "compression_threads",
         "persontrait_file", "add_metadata", "painted_prefix", "initial_viral_load",
-        "seed_fasta", "linelist_filter",
+        "mutation_rate_per_cycle", "seed_fasta", "linelist_filter",
     ):
         setattr(args, attr, None)
     args.mutation_model = None
@@ -398,7 +400,7 @@ def _parse_date(value):
         sys.exit(f"ERROR: could not read '{value}' as an ISO date (YYYY-MM-DD).")
 
 
-def _context_ids(explicit=None):
+def _context_ids(explicit=None, cfg=None):
     """Sequence ids that legitimately have no line-list row.
 
     The reference and the clade anchor are analysis *context*, not simulated
@@ -407,8 +409,10 @@ def _context_ids(explicit=None):
     reference -- and a join check that counted it as unmatched would block a
     build over a record that is supposed to be there.
 
-    Read from cfg/nextstrain/reference_id.txt, which is also what ncov's
-    subsampling `include` uses, so the two cannot drift apart.
+    Read from cfg/nextstrain/reference_id.txt (which ncov's subsampling
+    `include` also uses) plus the first header ID of `genetic_painter.reference_fasta`
+    when a project config is supplied, so non-COVID reference genomes are
+    exempted automatically without editing tracked ncov files.
     """
     if explicit:
         return {i.strip() for i in explicit if i.strip()}
@@ -419,6 +423,15 @@ def _context_ids(explicit=None):
             line = line.strip()
             if line and not line.startswith("#"):
                 out.add(line)
+    if cfg is not None:
+        ref_path = cfg.get("genetic_painter.reference_fasta", default=None)
+        if ref_path and Path(str(ref_path)).is_file():
+            try:
+                ref_ids = _fasta_ids(ref_path)
+                if ref_ids:
+                    out.add(ref_ids[0])
+            except OSError:
+                pass
     return out
 
 
@@ -496,7 +509,8 @@ def cmd_check_join(args) -> int:
                  f"{' ...' if len(cols) > 12 else ''}")
     meta_ids = set(meta_vals)
 
-    context = _context_ids(args.ignore_ids)
+    cfg = _load_config(args) if getattr(args, "config", None) and Path(args.config).exists() else None
+    context = _context_ids(args.ignore_ids, cfg=cfg)
     exempt = header_set & context
     missing = (header_set - meta_ids) - context
     extra = meta_ids - header_set
@@ -825,7 +839,7 @@ def cmd_nextstrain_config(args) -> int:
         sys.exit(f"ERROR: {metadata} has no '{args.column}' column.\n"
                  f"       columns: {', '.join(meta_cols[:12])}"
                  f"{' ...' if len(meta_cols) > 12 else ''}")
-    context = _context_ids(args.ignore_ids)
+    context = _context_ids(args.ignore_ids, cfg=cfg)
     exempt = set(seq_ids) & context
     missing = (set(seq_ids) - set(meta_vals)) - context
     denom = len(set(seq_ids)) - len(exempt)
@@ -2280,7 +2294,7 @@ def _benchmark_clock(args) -> int:
             # is structurally 0, and it carries Wuhan-Hu-1's real 2019-12-26
             # collection date, ~500 days before any simulated infection. Left
             # in, it reports a 537-day span for a 70-day study.
-            drop = set() if args.keep_context else _context_ids(args.exclude_id)
+            drop = set() if args.keep_context else _context_ids(args.exclude_id, cfg=cfg)
 
             # Bound the window to the simulated period unless told otherwise.
             # Only for simulated data -- clipping real sequences to the
@@ -3083,6 +3097,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "unrestricted set.")
     sp.add_argument("--mutation-model", dest="mutation_model",
                     choices=["rate_limit", "simple", "poor"])
+    sp.add_argument("--mutation-rate-per-cycle", dest="mutation_rate_per_cycle", type=float,
+                    default=None,
+                    help="Per-site, per-cycle polymerase substitution rate for rate_limit "
+                         "(config: genetic_painter.mutation_rate_per_cycle; default 3.40e-6)")
     sp.add_argument("--initial-viral-load", dest="initial_viral_load", type=float)
     sp.add_argument("--seed", type=int)
     sp.add_argument("--proportional", action="store_true", default=None)

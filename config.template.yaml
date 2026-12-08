@@ -365,6 +365,11 @@ genetic_painter:
   # simple     : per-site threshold draw
   # poor       : 50% random substitution null model
   mutation_model: "rate_limit"
+  # Per-site, per-replication-cycle polymerase substitution rate (mu_cycle).
+  # 3.40e-6 is ExoN-proofread coronavirus fidelity (SARS-CoV-2); non-proofreading
+  # RNA virus RdRp (e.g. Influenza A / H5N1) typically sits in ~2e-5 to 1e-4,
+  # while dsDNA viruses sit near ~1e-7.
+  mutation_rate_per_cycle: 3.40e-6
   # Transmission bottleneck: founding virions per transmission. Genomic
   # studies of SARS-CoV-2 put Nb at roughly 1-5 with a median near 1-2
   # (Popa et al. 2020; Lythgoe et al. 2021; Martin & Koelle 2021).

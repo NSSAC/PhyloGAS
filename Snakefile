@@ -637,6 +637,7 @@ rule paint_network:
         start_date=cfg("genetic_painter.start_date"),
         painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
         mutation_model=cfg("genetic_painter.mutation_model", "rate_limit"),
+        mutation_rate_per_cycle=cfg("genetic_painter.mutation_rate_per_cycle", None),
         initial_viral_load=cfg("genetic_painter.initial_viral_load", 10),
         # Sets the emergent molecular clock, so a change must repaint.
         peak_viral_load=cfg("genetic_painter.peak_viral_load", None),
