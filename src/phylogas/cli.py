@@ -383,6 +383,47 @@ def cmd_filter_viable_linelist(args) -> int:
     return 0
 
 
+def cmd_extract_auspice_msa(args) -> int:
+    """Reconstruct an exact concatenated (or single-segment) aligned MSA, reference
+    FASTA, and host-stratified donor seed pools from a Nextstrain Auspice v2 JSON.
+    """
+    from .seqprep.auspice_msa import extract_auspice_msa
+
+    if args.dry_run:
+        print(
+            f"[dry-run] extract-auspice-msa: {args.auspice_json} -> {args.outdir} "
+            f"(prefix={args.prefix}, max_ambiguous={args.max_ambiguous})"
+        )
+        return 0
+    try:
+        summary = extract_auspice_msa(
+            auspice_json_path=args.auspice_json,
+            outdir=args.outdir,
+            prefix=args.prefix,
+            reference_id=args.reference_id,
+            max_ambiguous=float(args.max_ambiguous),
+            compress_msa=not bool(args.no_compress),
+            force=bool(args.force),
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
+
+    tag = "Reused existing" if summary.get("reused_existing") else "Reconstructed"
+    print(
+        f"{tag} {summary['kept_tips_le_max_ambiguous']:,} / {summary['total_tips_in_tree']:,} "
+        f"aligned genomes ({summary['genome_length']:,} nt; "
+        f"{summary['polymorphic_acgt_sites']:,} polymorphic sites; "
+        f"{summary['ancestral_mismatches']} ancestral mismatches)"
+    )
+    print(f"  Reference : {summary['outputs']['reference_fasta']}  (>{summary['reference_id']})")
+    print(f"  MSA       : {summary['outputs']['training_msa']}")
+    print(
+        f"  Donors    : spill={summary['n_spill_donors']:,} ({summary['outputs']['spill_donors_fasta']}), "
+        f"conf={summary['n_conf_donors']:,} ({summary['outputs']['conf_donors_fasta']})"
+    )
+    return 0
+
+
 def cmd_subset_fasta(args) -> int:
     """Stage 5: pull the sampled strains out of the full ground-truth FASTA."""
     script = _PKG / "seqprep" / "subset_fasta_streaming.py"
@@ -1176,10 +1217,22 @@ def cmd_validate_config(args) -> int:
     print("\nInput files:")
 
     seed_mode = str(cfg.get("seeds.mode", default="clustertracker") or "clustertracker").strip().lower()
-    if seed_mode == "local_fasta" and cfg.get("seeds.source_fasta", default=None):
-        checks.append(("seeds.source_fasta", "donor seed FASTA (local_fasta)"))
-        fixes["donor seed FASTA (local_fasta)"] = "point seeds.source_fasta at an aligned donor FASTA"
-        built.add("seed FASTA")
+    if seed_mode == "local_fasta":
+        by_root = cfg.get("seeds.source_fasta_by_root_source", default=None)
+        has_local_pool = False
+        if cfg.get("seeds.source_fasta", default=None):
+            checks.append(("seeds.source_fasta", "donor seed FASTA (local_fasta)"))
+            fixes["donor seed FASTA (local_fasta)"] = "point seeds.source_fasta at an aligned donor FASTA"
+            has_local_pool = True
+        if isinstance(by_root, dict) and by_root:
+            for rk, rv in sorted(by_root.items()):
+                if rv:
+                    lbl = f"donor seed pool '{rk}'"
+                    checks.append((None, lbl, rv))
+                    fixes[lbl] = f"point seeds.source_fasta_by_root_source.{rk} at an aligned donor FASTA (or run phylogas extract-auspice-msa)"
+                    has_local_pool = True
+        if has_local_pool:
+            built.add("seed FASTA")
 
     # Resolved rather than looked up directly: these are produced under one
     # config key and read under another (see _seed_fasta_path).
@@ -3005,36 +3058,42 @@ def _report_nextstrain(cfg) -> None:
         return
 
     if rec.backend == "generic_augur":
-        aug_bin = str(cfg.get("nextstrain.augur", default="") or "") or shutil.which("augur")
-        if aug_bin and (Path(aug_bin).is_file() or shutil.which(aug_bin)):
-            print(f"  [okay] {'augur CLI':28s} {aug_bin}")
-        else:
-            print(f"  [MISS] {'augur CLI':28s} augur not on PATH (or set nextstrain.augur)")
-        return
+        from . import nextstrain_runtime as _rt
 
-    ns_dir = str(cfg.get("nextstrain.dir", default="") or "")
-    label = f"{rec.name} checkout"
-    if not ns_dir:
-        print(f"  [ -- ] {label:28s} (nextstrain.dir not set)")
-    elif not (Path(ns_dir).expanduser() / "Snakefile").is_file():
-        print(f"  [todo] {label:28s} {ns_dir}  (cloned by `phylogas ncov-checkout`,"
-              f" or automatically by `phylogas run`)")
+        aug_cfg = str(cfg.get("nextstrain.augur", default="") or "")
+        if aug_cfg and (Path(aug_cfg).is_file() or shutil.which(aug_cfg)):
+            print(f"  [okay] {'augur CLI':28s} {aug_cfg}")
+            return
+        cmd_rt, src_rt = _rt.tool_command("augur")
+        if cmd_rt is not None:
+            print(f"  [okay] {'augur CLI':28s} {cmd_rt[0]} ({src_rt})")
+            return
+        if shutil.which("nextstrain") is None:
+            print(f"  [MISS] {'augur / nextstrain CLI':28s} neither augur nor nextstrain on PATH")
+            return
+        # Fall through to check `nextstrain` CLI runtime below (used via `nextstrain shell`)
     else:
-        print(f"  [okay] {label:28s} {ns_dir}")
-
-    runner = str(cfg.get("nextstrain.runner", default="nextstrain"))
-    if runner == "snakemake":
-        # No CLI needed: snakemake --use-conda builds ncov's own environment,
-        # so what has to exist is snakemake and something to build it with.
-        label = "runner: snakemake"
-        missing = [t for t in ("snakemake",) if shutil.which(t) is None]
-        if not (shutil.which("conda") or shutil.which("mamba")):
-            missing.append("conda or mamba")
-        if missing:
-            print(f"  [MISS] {label:28s} not on PATH: {', '.join(missing)}")
+        ns_dir = str(cfg.get("nextstrain.dir", default="") or "")
+        label = f"{rec.name} checkout"
+        if not ns_dir:
+            print(f"  [ -- ] {label:28s} (nextstrain.dir not set)")
+        elif not (Path(ns_dir).expanduser() / "Snakefile").is_file():
+            print(f"  [todo] {label:28s} {ns_dir}  (cloned by `phylogas ncov-checkout`,"
+                  f" or automatically by `phylogas run`)")
         else:
-            print(f"  [okay] {label:28s} snakemake + conda found")
-        return
+            print(f"  [okay] {label:28s} {ns_dir}")
+
+        runner = str(cfg.get("nextstrain.runner", default="nextstrain"))
+        if runner == "snakemake":
+            label = "runner: snakemake"
+            missing = [t for t in ("snakemake",) if shutil.which(t) is None]
+            if not (shutil.which("conda") or shutil.which("mamba")):
+                missing.append("conda or mamba")
+            if missing:
+                print(f"  [MISS] {label:28s} not on PATH: {', '.join(missing)}")
+            else:
+                print(f"  [okay] {label:28s} snakemake + conda found")
+            return
 
     label = "nextstrain CLI"
     if shutil.which("nextstrain") is None:
@@ -3374,6 +3433,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--seed", dest="seed", type=int, default=None,
                     help="Random seed for --sampling random")
     sp.set_defaults(func=cmd_prep_seeds)
+
+    # -- extract-auspice-msa ----------------------------------------------
+    sp = sub.add_parser(
+        "extract-auspice-msa",
+        help="Reconstruct an exact aligned training MSA, reference FASTA, and donor seed pools from an Auspice v2 JSON",
+    )
+    add_common(sp)
+    sp.add_argument("--auspice-json", dest="auspice_json", required=True,
+                    help="Input Nextstrain Auspice v2 JSON (.json / .json.gz / .json.xz) carrying root_sequence.nuc")
+    sp.add_argument("--outdir", required=True,
+                    help="Destination directory for reconstructed reference, MSA, and donor seed FASTAs")
+    sp.add_argument("--prefix", default="h5n1_concat",
+                    help="Filename prefix inside --outdir (default: h5n1_concat)")
+    sp.add_argument("--reference-id", dest="reference_id",
+                    default="H5N1/cattle_outbreak_root/2024",
+                    help="FASTA header ID for the reconstructed ancestral root sequence")
+    sp.add_argument("--max-ambiguous", dest="max_ambiguous", type=float, default=0.05,
+                    help="Maximum fraction of non-ACGT bases permitted in kept tips (default: 0.05)")
+    sp.add_argument("--no-compress", dest="no_compress", action="store_true", default=False,
+                    help="Write plain .fasta instead of .fasta.xz for the training MSA")
+    sp.add_argument("--force", action="store_true", default=False,
+                    help="Rebuild even when up-to-date outputs already exist")
+    sp.set_defaults(func=cmd_extract_auspice_msa)
 
     # -- filter-viable-linelist -------------------------------------------
     sp = sub.add_parser(

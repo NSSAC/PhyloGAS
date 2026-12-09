@@ -714,6 +714,8 @@ rule simulate_linelist:
         stop_tick=(cfg("genetic_painter.start_tick", 0) + cfg("genetic_painter.num_ticks", 0)),
         seed=cfg("random_seed", 42),
         schedule=cfg("ascertainment.schedule_input", ""),
+        schedule_arg=(f" --schedule_input {_json.dumps(str(cfg('ascertainment.schedule_input')))}"
+                      if str(cfg("ascertainment.schedule_input", "") or "").strip() else ""),
         # TwinSampler changed its own default to just_components when
         # benchmark variant assignment moved to `phylogas assign-variants`.
         # This fallback used to say variant_bipartite, which would have
@@ -748,8 +750,8 @@ rule simulate_linelist:
         "--households {input.households}{params.rucc_arg} "
         "--ascertain {input.ascertain} --start_date {params.start_date} "
         "--start_tick {params.start_tick} --stop_tick {params.stop_tick} "
-        "--out {output.linelist} --seed {params.seed} --output_all_events "
-        "--schedule_input {params.schedule} --variant_mode {params.variant_mode} "
+        "--out {output.linelist} --seed {params.seed} --output_all_events"
+        "{params.schedule_arg} --variant_mode {params.variant_mode} "
         "--country {params.country:q} --region {params.region:q} "
         "--division {params.division:q} --division_abbr {params.division_abbr:q} "
         "--prefix_override {params.prefix_override:q}"

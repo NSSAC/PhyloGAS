@@ -624,15 +624,34 @@ def run_generic_augur_build(
     nt_muts = work_dir / "nt_muts.json"
 
     root_id = str(refine_cfg.get("root") or "ROOT")
+    direct_cmd: list[str] | None = None
+    direct_src = ""
+    if augur_bin:
+        direct_cmd = [str(augur_bin)]
+        direct_src = "explicit"
+    else:
+        from . import nextstrain_runtime as _rt
+
+        direct_cmd, direct_src = _rt.tool_command("augur", ncov_dir=stage_root_dir)
+
     if not dry_run:
-        if shutil.which(exe) is None and not Path(exe).is_file():
+        if direct_cmd is not None:
+            exe_check = direct_cmd[0]
+            if shutil.which(exe_check) is None and not Path(exe_check).is_file():
+                raise FileNotFoundError(
+                    f"augur executable not found ({exe_check!r}). Install augur in your environment "
+                    f"or set `nextstrain.augur` in config.yaml."
+                )
+        elif shutil.which("nextstrain") is None:
             raise FileNotFoundError(
-                f"augur executable not found ({exe!r}). Install augur in your environment "
-                f"or set `nextstrain.augur` in config.yaml."
+                "Neither `augur` nor `nextstrain` CLI was found on PATH (or under $NEXTSTRAIN_HOME). "
+                "Install augur, configure the Nextstrain CLI runtime, or set `nextstrain.augur`."
             )
         filtered_fa, adjusted_meta, root_id, _ = _merge_inputs_for_generic_augur(
             stage_root_dir, rendered_cfg, build_name, work_dir
         )
+
+    exe_label = direct_cmd[0] if direct_cmd else (augur_bin or "augur")
 
     cmds: list[list[str]] = [
         [
@@ -747,13 +766,50 @@ def run_generic_augur_build(
 
     if dry_run:
         for c in cmds:
-            print("[dry-run] " + " ".join(c))
+            print("[dry-run] " + " ".join([exe_label, *c[1:]]))
         return 0
 
     out_auspice_path.parent.mkdir(parents=True, exist_ok=True)
+    if direct_cmd is not None:
+        run_env = dict(os.environ)
+        if direct_src == "runtime":
+            bin_dir = str(Path(direct_cmd[0]).parent)
+            cur_p = run_env.get("PATH", "")
+            run_env["PATH"] = f"{bin_dir}:{cur_p}" if cur_p else bin_dir
+        for c in cmds:
+            full_argv = [*direct_cmd, *c[1:]]
+            print("+ " + " ".join(full_argv), flush=True)
+            res = subprocess.run(full_argv, env=run_env)
+            if res.returncode != 0:
+                return res.returncode
+        return 0
+
+    # Container runtime fallback via `nextstrain shell <mount_root>` (Singularity / Docker)
+    from . import nextstrain_runtime as _rt
+
+    mount_root = Path(
+        os.path.commonpath(
+            [
+                str(stage_root_dir.resolve()),
+                str(work_dir.resolve()),
+                str(out_auspice_path.resolve().parent),
+            ]
+        )
+    )
+
+    def _rel_if_under(arg: str) -> str:
+        p = Path(arg)
+        if p.is_absolute() or str(arg).startswith(str(stage_root_dir)) or str(arg).startswith(str(work_dir)) or str(arg) == str(out_auspice_path):
+            try:
+                return str(p.resolve().relative_to(mount_root))
+            except ValueError:
+                return arg
+        return arg
+
     for c in cmds:
-        print("+ " + " ".join(c), flush=True)
-        res = subprocess.run(c)
-        if res.returncode != 0:
-            return res.returncode
+        rel_args = [_rel_if_under(a) for a in c[1:]]
+        print(f"+ [nextstrain shell {mount_root}] augur " + " ".join(rel_args), flush=True)
+        proc, _src = _rt.run("augur", rel_args, ncov_dir=mount_root, capture_output=False)
+        if proc is None or proc.returncode != 0:
+            return 1 if proc is None else proc.returncode
     return 0

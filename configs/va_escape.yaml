@@ -100,8 +100,8 @@ population:
 # ---------------------------------------------------------------------------
 pathogen:
   # Metadata `virus` column written to both painted metadata and TwinSampler
-  # line lists (set to e.g. "avian-flu" when painting H5N1 / GoatFlu genomes).
-  virus: "ncov"
+  # line lists.
+  virus: "avian-flu"
   # "auto" -> "ESC" because abm.type is "escape" (producing strain IDs such as
   # USA/VA-ESC-1001.10/2027 across both genetic_painter and TwinSampler).
   strain_tag: "auto"
@@ -120,77 +120,25 @@ variant:
 # 3. Seed acquisition  (phylogas prep-seeds)
 # ---------------------------------------------------------------------------
 seeds:
-  # Currently configured with Virginia SARS-CoV-2 Delta seeds as a drop-in
-  # smoke-test genome overlay on ESCAPE's transmission tree. To paint an avian
-  # influenza / non-COVID pathogen instead, switch to `local_fasta`:
-  #   mode: "local_fasta"
-  #   source_fasta: "{data_dir}/goatflu/donor_seeds.fasta"
-  #   # Or stratify donor pools by ESCAPE's `<log>.chains.csv` `root_source`:
-  #   # source_fasta_by_root_source:
-  #   #   spill: "{data_dir}/goatflu/zoonotic_spill_seeds.fasta"
-  #   #   conf:  "{data_dir}/goatflu/human_travel_seeds.fasta"
-  #   sampling: "random"
-  output_folder: "{data_dir}/importations/sequences"
-  # Skip TLS verification when fetching the UCSC cluster TSV. The
-  # clustertracker.gi.ucsc.edu certificate expired 2025-07-02; until it is
-  # renewed, --seed_mode cannot download its input without this. Prefer
-  # --input_file with a local copy where practical.
+  # Concatenated 8-segment (13,590 nt) H5N1 donor pools reconstructed from the
+  # FIELD repository's Nextstrain cattle-outbreak Auspice JSON via
+  # `phylogas extract-auspice-msa` (run automatically by slurm/prepare_escape_h5n1.sh).
+  # Stratified by ESCAPE's `<log>.chains.csv` `root_source` column (`spill` =
+  # cattle/avian zoonotic spillovers; `conf` = human/mammalian point-source chains).
+  mode: "local_fasta"
+  source_fasta: "{data_dir}/h5n1_concat/h5n1_concat_all_donors.fasta"
+  source_fasta_by_root_source:
+    spill: "{data_dir}/h5n1_concat/h5n1_concat_zoonotic_spill_donors.fasta"
+    conf: "{data_dir}/h5n1_concat/h5n1_concat_human_mammal_conf_donors.fasta"
+  sampling: "random"
+  output_folder: "{data_dir}/h5n1_concat"
   insecure_download: false
-  # Cluster table to build the schedule and seeds from.
-  #  * This snapshot is what the published EpiHiper schedules came from; every
-  #    state's schedule reproduces from it exactly. Use it to re-seed an
-  #    EXISTING run: the seeds must match the ABM's importations day for day,
-  #    and even one extra importation shifts every later pairing.
-  #    It covers only CA, GA, MA, MN, VA and WA.
-  #  * Empty downloads UCSC's full hardcoded_clusters.tsv: any state, and the
-  #    right choice for a NEW ABM run, since prep-seeds then writes the
-  #    schedule and the seeds together. For the five simulated states it is
-  #    within 0.5% of the snapshot (Delta: +0 to +18 importations, same first
-  #    day), so it is the same data a few revisions later.
-  input_file: "{data_dir}/importations/sarscov2_clusters_2024_11_12_filtered.tsv.gz"
-  # How to drop temporal outliers when choosing importation seeds:
-  #   none | chaining | iqr | zscore
-  #
-  # `prep-seeds` writes the importation schedule and the seed FASTA from the
-  # same clusters, so a dropped cluster leaves both. The schedules the published
-  # EpiHiper runs consumed were built with NO outlier filtering: use "none" to
-  # reproduce them, and anything else only when generating a fresh ABM run.
+  input_file: ""
   outlier_method: "none"
-
-  # An importation whose cluster has no sequence in Cov-Spectrum's open data
-  # borrows one from the nearest cluster of the same sublineage, recorded in
-  # the seed manifest's `surrogate_of` column. This matters where coverage is
-  # patchy: 397 of Washington's 3,739 Delta clusters have nothing to fetch,
-  # and dropping them would leave the painter with no genome for those chains.
-  # true drops them instead.
   no_surrogates: false
-
-  # Screening of each candidate seed before it is accepted. A seed founds a
-  # whole transmission chain, so one bad genome is inherited by every
-  # infection descending from it: Virginia's SECOND importation was a mixed
-  # Alpha/Delta assembly, and the ncov build's diagnostics then excluded
-  # 10,180 of 14,400 sampled genomes (71%) for contamination inherited from
-  # it. A rejected seed falls back to its cluster's next oldest sample.
-  #
-  #   nextclade  ncov's own diagnostic criteria, plus a check that the called
-  #              lineage sits inside variant.pango -- rolled up with the same
-  #              pango_aliasor machinery that chose the clusters, so no table
-  #              of variants to maintain. Runs nextclade from nextstrain.dir;
-  #              falls back to `basic` with a warning if it is not there.
-  #   basic      ambiguity and terminal coverage only. Cannot detect a
-  #              mixed-lineage assembly: counting differences from a consensus
-  #              does not separate contamination from a year of real
-  #              evolution (the Virginia seed scored 9 against a median of 8).
-  #   off        accept whatever comes back.
-  qc: "nextclade"
-  max_ambiguous: 0.05      # reject above this fraction of non-ACGT bases
-  max_contamination: 5     # reversion + contaminant mutations, as ncov counts them
-
-  # Earliest plausible date per variant. A cluster whose first sample predates
-  # its variant is re-dated to its first sample after this date, and that
-  # sample (not the suspect one) becomes its seed. Unset uses the defaults in
-  # phylogas.seqprep.cluster_seeds, which reproduce the published schedules.
-  #   variant_start: "B.1.1.7=2020-12-01,B.1.617.2=2021-03-01"
+  qc: "basic"
+  max_ambiguous: 0.05
+  max_contamination: 5
   variant_start: ""
 
 
@@ -252,7 +200,7 @@ training:
 # One run at a time: point run_dir at the next run and re-ingest.
 # ---------------------------------------------------------------------------
 escape:
-  run_dir: "/project/bii_nssac/biocomplexity/pgcoe/triple-P/data/simulations/VA/ens-v2/sw2c87acecaf-status_quo-r12"
+  run_dir: "/project/bii_nssac/biocomplexity/pgcoe/triple-P/data/simulations/VA/ens-v2/swf64482cd75-status_quo-r14"
   # Ignore ESCAPE's own case detection; TwinSampler is the ascertainment
   # model. The detections are still written to a sidecar for comparison.
   sim_detections: "ignore"
@@ -265,71 +213,35 @@ escape:
 # ---------------------------------------------------------------------------
 genetic_painter:
   # -- Training inputs (Mode 1: entropy analysis) --------------------------
-  # Real-world MSA the entropy "fitness map" is learned from -- an input, so
-  # it lives under data_dir. Fetch it with
-  #   phylogas fetch-data --config config.yaml --states va --with-training-sequences
-  # which queries Cov-Spectrum over the training window above and writes to
-  # this path. Cov-Spectrum serves open sequences, so there is no
-  # redistribution constraint; it is left out of git only because it is large
-  # and reproducible from the window.
-  # fetch-data stores it xz-compressed beside this name (.fasta.xz); `train`
-  # reads it either way, so leave the name as is.
-  align_fasta: "{data_dir}/training_sequences/{population.state}_delta.fasta"
+  # Concatenated 8-segment (13,590 nt) H5N1 cattle-outbreak alignment rebuilt
+  # from FIELD_software's Nextstrain Auspice v2 JSON via `phylogas extract-auspice-msa`.
+  align_fasta: "{data_dir}/h5n1_concat/h5n1_concat_training_msa.fasta.xz"
 
   # -- Fitness map (written by `train`, read by `paint`) -------------------
-  # Output of `train`, so it lives under results as stage 00. Point these at
-  # a pre-trained map instead if you have one -- the CLI resolves either, and
-  # `train` creates the directory it writes into.
-  #
-  # Note `np.save` appends .npy, so the matrix is written with that suffix
-  # whether or not the config says so; the loader tolerates both.
   entropy_thresholds: "{results_dir}/00_mutation_model/{project_name}.thresholds.txt"
   probability_matrix: "{results_dir}/00_mutation_model/{project_name}.base_threshold_df.npy"
 
   # -- Painting inputs (Mode 2: generation) --------------------------------
-  # Written by `phylogas prep-seeds --seed-mode` into seeds.output_folder,
-  # which is where this default points. The CLI also derives the name from
-  # population.state_name + variant.pango and looks in seeds.output_folder and
-  # <data_dir>/<state>/seeds, so a different state or lineage needs no edit
-  # here; point it at a staged file if you have one.
-  seed_fasta: "{seeds.output_folder}/{population.state_name}_B_1_617_2_seed_sequences.fasta"
-  # Used only to emit the reference as the first output record (see
-  # emit_reference). The ancestral genomes come from seed_fasta, not from here.
-  reference_fasta: "{data_dir}/reference/reference.fasta"
+  # Expanded 1:1 across ESCAPE's root introductions (`spill` + `conf`) by `rule prep_seeds`.
+  seed_fasta: "{results_dir}/00_seeds/{project_name}_seed_sequences.fasta"
+  reference_fasta: "{data_dir}/h5n1_concat/h5n1_concat_reference.fasta"
+  reference_location:
+    country: "USA"
+    division: "Texas"
+    divisionAbbr: "TX"
+    region: "North America"
+    date: "2024-01-01"
 
-  # Write the reference as the first record of the output FASTA and metadata.
-  #
-  # reference_fasta is headed "Wuhan/Hu-1/2019", which is what ncov's
-  # refine.root names, so with this on the painted FASTA is self-rooting --
-  # usable by augur or TreeTime directly, no Nextstrain install needed.
-  #
-  # Off by default because the --linelist-filter output sets do not get it,
-  # so the sets would disagree about whether the root is present. Through ncov
-  # it is redundant anyway (reference_data supplies the root), though harmless
-  # now that reference_fasta is byte-identical to ncov's copy. Turn it on for
-  # standalone use.
-  #
-  # Either way the clock metrics read reference_fasta directly, not this
-  # record, so mu_truth is unaffected.
   emit_reference: false
   output_prefix: "{results_dir}/01_synthetic_genomes/{project_name}"
-
-  # Which EpiHiper exit states to paint. A prefix captures every age-group
-  # suffix (E2_a, E2_s, ...). "E2" = variant 2 exposure.
   painted_prefix: "E2"
 
   # -- Mutation engine ------------------------------------------------------
-  # rate_limit : biophysical, burst-size + Poisson driven (recommended)
-  # simple     : per-site threshold draw
-  # poor       : 50% random substitution null model
   mutation_model: "rate_limit"
-  # Per-site, per-replication-cycle polymerase substitution rate (mu_cycle).
-  # 3.40e-6 = ExoN-proofread coronavirus fidelity (SARS-CoV-2); tune upward
-  # (~2e-5 to 1e-4) for non-proofreading RNA viruses such as Influenza A / H5N1.
-  mutation_rate_per_cycle: 3.40e-6
-  # Transmission bottleneck: founding virions per transmission. Genomic
-  # studies of SARS-CoV-2 put Nb at roughly 1-5 with a median near 1-2
-  # (Popa et al. 2020; Lythgoe et al. 2021; Martin & Koelle 2021).
+  # Non-proofreading Influenza A RdRp substitution rate (~2.3e-5 subs/site/cycle;
+  # Pauly et al. eLife 2017 / Sanjuan et al. 2010). Across L = 13,590 nt and
+  # E[cycles] = 3.37, this yields an emergent whole-genome clock of ~3-4e-3 subs/site/year.
+  mutation_rate_per_cycle: 2.30e-5
   initial_viral_load: 2
 
   # Burst size: virions per infected cell per replication cycle. It enters the
@@ -417,9 +329,9 @@ genetic_painter:
   # read from the tree's own dating (2026-12-06).
   start_date: "auto"
   start_tick: "auto"
-  # The status_quo-r12 run ends at tick 209, so 171 ticks covers it from 39.
-  # Painting past the end of a run is harmless but misleading in the metadata.
-  num_ticks: 171
+  # swf64482cd75-status_quo-r14 spans ticks 41..209 (2027-01-16..2027-07-03),
+  # so 169 ticks covers the entire simulated epidemic window.
+  num_ticks: 169
 
   # -- Output filtering ------------------------------------------------------
   # By default every painted infection is written. Each entry here adds an
@@ -457,14 +369,9 @@ genetic_painter:
 # ---------------------------------------------------------------------------
 ascertainment:
   parameters: "{data_dir}/ascertainment_parameters.yaml"
-  # Importation schedule on absolute ABM ticks (tick, date, variant, clusters,
-  # sample_count). Written by `prep-seeds` beside the seeds; `phylogas
-  # assign-variants` labels each simulated transmission chain from it.
-  schedule_input: "{seeds.output_folder}/{population.state_name}_importation_schedule.csv"
-  # How variant labels are assigned to transmission components:
-  #   variant_bipartite | variant_temporal | just_components
-  # Variant assignment moved to PhyloGAS; TwinSampler now emits component_id
-  # only. See benchmark.variant_mode below.
+  # ESCAPE uses simulation chain attribution (`benchmark.variant_source: simulation`),
+  # so no external importation schedule is needed here.
+  schedule_input: ""
   variant_mode: "just_components"
 
   # Which variant's states to keep. Applied before the time filter and
@@ -534,10 +441,10 @@ sampling:
 nextstrain:
   enabled: true
 
-  # Bundled pathogen recipe ("ncov", "h5n1", or "generic_augur"), or point
-  # `recipe_dir` at a custom multi-file pathogen folder. Switch `recipe: "h5n1"`
-  # (or `"generic_augur"`) when painting non-COVID genomes onto ESCAPE.
-  recipe: "ncov"
+  # Bundled H5N1 recipe (`backend: generic_augur`), which auto-synthesizes its
+  # reference bundle from `genetic_painter.reference_fasta` and runs the 5-step
+  # Augur + TreeTime + Mugration pipeline without requiring an ncov checkout.
+  recipe: "h5n1"
   recipe_dir: ""
   backend: ""
   context_ids: []
@@ -629,19 +536,14 @@ nextstrain:
 benchmark:
   outdir: "{results_dir}/05_benchmarks"
 
-  # Matching strategy for `phylogas assign-variants`: bipartite | temporal
+  # Label transmission chains directly from ESCAPE's `<log>.chains.csv`
+  # `root_source` attribution (`spill` vs. `conf`).
+  variant_source: "simulation"
   variant_mode: "bipartite"
-
-  # Schedule whose `variant` column becomes each transmission chain's
-  # `variant_benchmark` label, the truth the prevalence benchmark scores
-  # samples against. assign-variants matches each chain's first tick to the
-  # schedule's ticks. Format: tick,date,variant,clusters,sample_count.
-  #  - Default: the schedule `prep-seeds` writes, one row per real importation
-  #    day, labelled by each cluster's sublineage (AY.44, AY.103, ...).
-  #  - Overlay: any other schedule in that format, to test recovery of a
-  #    chosen prevalence profile. The original manufactured one is bundled:
-  #      variant_schedule: "{data_dir}/variant_overlays/Virginia_importation_schedule.csv"
-  variant_schedule: "{seeds.output_folder}/{population.state_name}_importation_schedule.csv"
+  variant_schedule: ""
+  ht_prevalence: true
+  ht_strata:
+    - "county"
 
   # --- Ground-truth inputs --------------------------------------------------
   # Each accepts:

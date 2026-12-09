@@ -758,3 +758,69 @@ class TestPathogenMetadataAndMultiFileRecipes:
         hdr_cols = (shared_staged / "references_metadata.tsv").read_text().splitlines()[0].split("\t")
         assert len(hdr_cols) == 38
         assert "gisaid_epi_isl" in hdr_cols and "pango_lineage" in hdr_cols
+
+    def test_extract_auspice_msa_rebuilds_exact_sequences_and_host_pools(
+        self, tmp_path: Path
+    ):
+        import gzip
+        from phylogas import cli
+        from phylogas.seqprep import local_seeds
+
+        root_seq = "ACGTACGTAA"  # 10 nt
+        aus = {
+            "meta": {"genome_annotations": {"nuc": {"start": 1, "end": 10}, "PB2": {"start": 1, "end": 5}, "HA": {"start": 6, "end": 10}}},
+            "root_sequence": {"nuc": root_seq},
+            "tree": {
+                "name": "NODE_ROOT",
+                "branch_attrs": {"mutations": {"nuc": ["A1G"]}},  # -> GCGTACGTAA
+                "children": [
+                    {
+                        "name": "A/Cattle/TX/1/2024",
+                        "branch_attrs": {"mutations": {"nuc": ["C2T"]}},  # -> GTGTACGTAA
+                        "node_attrs": {"host": {"value": "Cattle"}, "genoflu": {"value": "B3.13"}},
+                    },
+                    {
+                        "name": "A/Human/TX/37/2024",
+                        "branch_attrs": {"mutations": {"nuc": ["A10C"]}},  # -> GCGTACGTAC
+                        "node_attrs": {"host": {"value": "Human"}, "genoflu": {"value": "B3.13"}},
+                    },
+                    {
+                        "name": "A/Missing/HalfN/2024",
+                        "branch_attrs": {"mutations": {"nuc": ["C6N", "G7N", "T8N", "A9N"]}},  # 40% N -> filtered
+                        "node_attrs": {"host": {"value": "Avian"}},
+                    },
+                ],
+            },
+        }
+        jpath = tmp_path / "toy_concat.json.gz"
+        with gzip.open(jpath, "wt", encoding="utf-8") as fh:
+            json.dump(aus, fh)
+
+        outdir = tmp_path / "h5n1_concat"
+        rc = cli.main(
+            [
+                "extract-auspice-msa",
+                "--auspice-json",
+                str(jpath),
+                "--outdir",
+                str(outdir),
+                "--prefix",
+                "toy",
+                "--max-ambiguous",
+                "0.05",
+            ]
+        )
+        assert rc == 0
+
+        ref_recs = local_seeds.read_fasta_records(outdir / "toy_reference.fasta")
+        assert ref_recs == [("H5N1/cattle_outbreak_root/2024", "ACGTACGTAA")]
+
+        msa_recs = local_seeds.read_fasta_records(outdir / "toy_training_msa.fasta.xz")
+        assert msa_recs == [
+            ("A/Cattle/TX/1/2024", "GTGTACGTAA"),
+            ("A/Human/TX/37/2024", "GCGTACGTAC"),
+        ]
+        spill_recs = local_seeds.read_fasta_records(outdir / "toy_zoonotic_spill_donors.fasta")
+        conf_recs = local_seeds.read_fasta_records(outdir / "toy_human_mammal_conf_donors.fasta")
+        assert spill_recs == [("A/Cattle/TX/1/2024", "GTGTACGTAA")]
+        assert conf_recs == [("A/Human/TX/37/2024", "GCGTACGTAC")]
