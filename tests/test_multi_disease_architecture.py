@@ -1388,3 +1388,83 @@ class TestBipartiteSeedPairingAndSeedVariantSource:
         assert float(row0["mean_substitutions"]) == pytest.approx(1.0)
         assert int(row0["pairs_over_8"]) == 0
         assert out_div.is_file()
+
+    def test_synthesized_outgroup_blank_county_auspice_enrichment_and_poisson_note(
+        self, tmp_path: Path, capsys
+    ):
+        import shutil
+        import yaml
+        from phylogas import nextstrain_recipes as nr
+        from phylogas.benchmark import runner
+
+        repo = Path(__file__).resolve().parents[1]
+        recipe = nr.resolve_pathogen_recipe({"nextstrain": {"recipe": "h5n1"}}, repo)
+        base_cfg = yaml.safe_load(recipe.base_path.read_text(encoding="utf-8"))
+
+        ref_fa = tmp_path / "ref.fasta"
+        seq = "ACGT" * 500
+        ref_fa.write_text(f">H5N1/cattle_outbreak_root/2024\n{seq}\n", encoding="utf-8")
+
+        shared_dest = tmp_path / "_stage" / "data" / "phylogas" / "_shared"
+        nr.stage_recipe_assets_and_references(
+            recipe,
+            base_cfg,
+            shared_dest,
+            lambda s, d: (d.parent.mkdir(parents=True, exist_ok=True), shutil.copy2(s, d), "copied")[2],
+            reference_fasta=ref_fa,
+            reference_location={"country": "USA", "division": "Texas", "region": "North America", "date": "2026-09-15"},
+            virus="avian-flu",
+        )
+        ref_meta = pd.read_csv(shared_dest / "references_metadata.tsv", sep="\t", dtype=str, keep_default_na=False)
+        assert ref_meta.loc[0, "division"] == "Texas"
+        assert ref_meta.loc[0, "county"] == ""
+
+        # Stage focal arm without variant_benchmark first -> auspice config prunes variant_benchmark
+        arm_dir = tmp_path / "_stage" / "data" / "phylogas" / "1S__surs"
+        arm_dir.mkdir(parents=True)
+        s1 = "USA/VA-ESC-10.41/2027"
+        (arm_dir / "arm.fasta").write_text(f">{s1}\n{seq}\n", encoding="utf-8")
+        pd.DataFrame(
+            [{"strain": s1, "virus": "avian-flu", "date": "2027-01-16", "region": "North America", "country": "USA", "division": "Virginia", "county": "Fairfax County", "component_id": "1"}]
+        ).to_csv(arm_dir / "samples.csv", index=False)
+
+        rendered = {
+            "inputs": [
+                {"name": "ref", "metadata": "data/phylogas/_shared/references_metadata.tsv", "aligned": "data/phylogas/_shared/references_sequences.fasta"},
+                {"name": "focal", "metadata": "data/phylogas/1S__surs/samples.csv", "aligned": "data/phylogas/1S__surs/arm.fasta"},
+            ],
+            "refine": {"root": "H5N1/cattle_outbreak_root/2024"},
+            "builds": {"b1": {"subsampling_scheme": "strategy_focal_context"}},
+        }
+        work1 = tmp_path / "work_no_vb"
+        _, adj1, _, _ = nr._merge_inputs_for_generic_augur(tmp_path / "_stage", rendered, "b1", work1)
+        ac_src = shared_dest / "auspice_config.json"
+        ac_res1 = nr._resolve_auspice_config_for_metadata(ac_src, adj1, ["county", "country", "region"], work1)
+        assert ac_res1 != ac_src
+        res1_json = json.loads(ac_res1.read_text(encoding="utf-8"))
+        assert "variant_benchmark" not in [c["key"] for c in res1_json["colorings"]]
+        assert "variant_benchmark" not in res1_json["filters"]
+
+        # Now supply allevents_variants.csv -> variant_benchmark is attached and retained in auspice_config
+        var_csv = tmp_path / "allevents_variants.csv"
+        pd.DataFrame([{"strain": s1, "component_id": "1", "variant_benchmark": "spill"}]).to_csv(var_csv, index=False)
+        work2 = tmp_path / "work_with_vb"
+        _, adj2, _, _ = nr._merge_inputs_for_generic_augur(
+            tmp_path / "_stage", rendered, "b1", work2, variants_csv=var_csv
+        )
+        df2 = pd.read_csv(adj2, sep="\t", dtype=str, keep_default_na=False)
+        assert list(df2["variant_benchmark"]) == ["", "spill"]
+
+        # Verify Poisson tail note on >8 substitutions warning
+        fa9 = tmp_path / "p9.fasta"
+        fa9.write_text(
+            ">USA/VA-ESC-1.1/2027\nAAAAAAAAAA\n>USA/VA-ESC-2.5/2027\nCCCCCCCCCA\n",
+            encoding="utf-8",
+        )
+        inf9 = tmp_path / "inf9.csv"
+        inf9.write_text("alias_pid,alias_contact,exposure_tick\n1.1,-1,1\n2.5,1.1,5\n", encoding="utf-8")
+        capsys.readouterr()
+        runner.benchmark_sequence(painted_fasta=str(fa9), infections=str(inf9))
+        out_warn = capsys.readouterr().out
+        assert "WARNING: pairs with >8 substitutions" in out_warn
+        assert "Poisson tail" in out_warn

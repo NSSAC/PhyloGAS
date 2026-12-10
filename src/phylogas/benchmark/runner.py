@@ -395,7 +395,21 @@ def benchmark_sequence(
     for k, v in summary.items():
         print(f"  {k:24s} {v}")
     if summary["pairs_over_8"]:
+        lam = summary["mean_substitutions"]
+        p_le_8 = 0.0
+        if lam >= 0:
+            term = float(np.exp(-lam))
+            p_le_8 = term
+            for k in range(1, 9):
+                term *= lam / k
+                p_le_8 += term
+        expected_over_8 = max(0.0, 1.0 - p_le_8) * len(d)
         print("  WARNING: pairs with >8 substitutions suggest mis-assigned parent genomes.")
+        print(f"           (note: the >8 cutoff was calibrated for SARS-CoV-2 at ~0.34 subs/edge; "
+              f"at mean={lam:.2f} across {len(d):,} pairs, a homogeneous Poisson tail alone "
+              f"expects ~{expected_over_8:.1f} pairs >8 — and slightly more with burst-size "
+              f"variation — so a handful of draws at max=9..10 is normal when mean >= ~1, "
+              f"whereas tens/hundreds or max >> 10 indicates mis-assigned parents.)")
 
     # Added after the print loop above, which would otherwise repeat the
     # interval lines generation_interval has already written.

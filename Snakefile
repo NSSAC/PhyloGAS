@@ -1064,6 +1064,7 @@ if cfg("nextstrain.enabled", False):
                      if NS_ARMS else "$^")
             input:
                 configfile=f"{NS_STAGE_BASE}/{NS_STAGE}/{{arm}}/config.yaml",
+                variants=([f"{BENCH_DIR}/allevents_variants.csv.xz"] if ALLEVENTS else []),
             output:
                 auspice=f"{NS_OUT}/{{arm}}/auspice.json",
             params:

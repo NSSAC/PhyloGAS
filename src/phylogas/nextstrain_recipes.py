@@ -459,7 +459,11 @@ def stage_recipe_assets_and_references(
     ref_region = str(loc.get("region") or "Global").strip()
     ref_country = str(loc.get("country") or "Reference").strip()
     ref_division = str(loc.get("division") or "Reference").strip()
-    ref_county = str(loc.get("county") or ref_division).strip()
+    # Leave county blank on synthesized outgroup references unless explicitly set
+    # (matching Wuhan/Hu-1/2019 in ncov/references_metadata.tsv), so division names
+    # like "Texas" do not pollute the county mugration alphabet or trigger missing
+    # county lat/long warnings in `augur export v2`.
+    ref_county = str(loc.get("county") or "").strip()
     eff_virus = str(
         virus
         or _cfg_get(cfg, "pathogen.virus", None)
@@ -512,11 +516,134 @@ def stage_recipe_assets_and_references(
     )
 
 
+def _attach_variant_benchmark_from_csv(
+    variants_csv: Path,
+    meta_rows_by_id: dict[str, dict[str, str]],
+    all_cols: list[str],
+    target_ids: set[str],
+) -> int:
+    """Stream ``allevents_variants.csv(.xz)`` and attach ``variant_benchmark`` to
+    matching rows in ``meta_rows_by_id`` without loading the full table into RAM.
+    """
+    if not target_ids or not variants_csv.is_file():
+        return 0
+    needed = {sid for sid in target_ids if sid in meta_rows_by_id and not meta_rows_by_id[sid].get("variant_benchmark")}
+    if not needed:
+        return 0
+
+    matched = 0
+    with _open_text_auto(variants_csv) as fh:
+        first = fh.readline()
+        if not first:
+            return 0
+        delim = "\t" if first.count("\t") >= first.count(",") else ","
+        fh.seek(0)
+        reader = csv.reader(fh, delimiter=delim)
+        header = next(reader, None)
+        if not header:
+            return 0
+        col_idx = {c.strip(): i for i, c in enumerate(header)}
+        s_idx = col_idx.get("strain")
+        v_idx = col_idx.get("variant_benchmark")
+        c_idx = col_idx.get("component_id")
+        if v_idx is None or (s_idx is None and c_idx is None):
+            return 0
+
+        comp_to_vb: dict[str, str] = {}
+        max_idx = max(i for i in (s_idx, v_idx, c_idx) if i is not None)
+        for row in reader:
+            if len(row) <= max_idx:
+                continue
+            vb = row[v_idx].strip()
+            if not vb:
+                continue
+            if c_idx is not None:
+                cid = row[c_idx].strip()
+                if cid and cid not in comp_to_vb:
+                    comp_to_vb[cid] = vb
+            if s_idx is not None:
+                sid = row[s_idx].strip()
+                if sid in needed:
+                    meta_rows_by_id[sid]["variant_benchmark"] = vb
+                    needed.remove(sid)
+                    matched += 1
+                    if not needed:
+                        break
+
+        # Fallback via component_id if any sampled rows matched by component rather than strain
+        if needed and comp_to_vb:
+            for sid in list(needed):
+                cid = meta_rows_by_id[sid].get("component_id", "").strip()
+                if cid and cid in comp_to_vb:
+                    meta_rows_by_id[sid]["variant_benchmark"] = comp_to_vb[cid]
+                    needed.remove(sid)
+                    matched += 1
+
+    if matched > 0 and "variant_benchmark" not in all_cols:
+        all_cols.append("variant_benchmark")
+    return matched
+
+
+def _resolve_auspice_config_for_metadata(
+    ac_path: Path,
+    metadata_tsv: Path,
+    trait_cols: list[str],
+    work_dir: Path,
+) -> Path:
+    """Return ``ac_path`` unchanged if every requested coloring/filter is backed by
+    non-empty metadata or Augur node data, else write a pruned copy into ``work_dir``
+    so ``augur export v2`` does not emit missing-field warnings.
+    """
+    if not ac_path.is_file() or not metadata_tsv.is_file():
+        return ac_path
+
+    nonempty_cols: set[str] = set()
+    with open(metadata_tsv, "r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            for k, v in row.items():
+                if k and v and v.strip() and v.strip() != "?":
+                    nonempty_cols.add(k.strip())
+
+    available = nonempty_cols | set(trait_cols) | {"gt", "num_date"}
+    raw = json.loads(ac_path.read_text(encoding="utf-8"))
+    changed = False
+
+    if isinstance(raw.get("colorings"), list):
+        kept_colorings = [
+            c for c in raw["colorings"]
+            if not isinstance(c, dict) or str(c.get("key") or "") in available
+        ]
+        if len(kept_colorings) != len(raw["colorings"]):
+            raw["colorings"] = kept_colorings
+            changed = True
+
+    if isinstance(raw.get("filters"), list):
+        kept_filters = [f for f in raw["filters"] if str(f) in available]
+        if len(kept_filters) != len(raw["filters"]):
+            raw["filters"] = kept_filters
+            changed = True
+
+    disp = raw.get("display_defaults")
+    if isinstance(disp, dict) and disp.get("color_by") and str(disp["color_by"]) not in available:
+        disp["color_by"] = "county" if "county" in available else "num_date"
+        changed = True
+
+    if not changed:
+        return ac_path
+
+    resolved = work_dir / "auspice_config_resolved.json"
+    resolved.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    return resolved
+
+
 def _merge_inputs_for_generic_augur(
     stage_root_dir: Path,
     rendered_cfg: dict,
     build_name: str,
     work_dir: Path,
+    *,
+    variants_csv: Path | None = None,
 ) -> tuple[Path, Path, str, int]:
     """Combine staged reference + arm sequences and metadata into a clean TSV + FASTA
     for standalone ``augur`` execution, returning ``(filtered_fasta, metadata_tsv, root_id, ref_len)``.
@@ -597,6 +724,12 @@ def _merge_inputs_for_generic_augur(
             focal_kept += 1
         kept_ids.append(sid)
 
+    if variants_csv is not None:
+        focal_kept_set = {sid for sid in kept_ids if sid not in force_keep}
+        _attach_variant_benchmark_from_csv(
+            Path(variants_csv), meta_rows_by_id, all_cols, focal_kept_set
+        )
+
     filtered_fa = work_dir / "filtered.fasta"
     adjusted_meta = work_dir / "metadata_adjusted.tsv"
 
@@ -626,6 +759,7 @@ def run_generic_augur_build(
     arm_config_path: Path,
     out_auspice_path: Path,
     build_results_dir: Path | None = None,
+    variants_csv: Path | None = None,
     threads: int = 4,
     augur_bin: str | None = None,
     dry_run: bool = False,
@@ -681,7 +815,7 @@ def run_generic_augur_build(
                 "Install augur, configure the Nextstrain CLI runtime, or set `nextstrain.augur`."
             )
         filtered_fa, adjusted_meta, root_id, _ = _merge_inputs_for_generic_augur(
-            stage_root_dir, rendered_cfg, build_name, work_dir
+            stage_root_dir, rendered_cfg, build_name, work_dir, variants_csv=variants_csv
         )
 
     exe_label = direct_cmd[0] if direct_cmd else (augur_bin or "augur")
@@ -788,6 +922,10 @@ def run_generic_augur_build(
     auspice_cfg_rel = files_cfg.get("auspice_config")
     if auspice_cfg_rel:
         ac_path = stage_root_dir / str(auspice_cfg_rel)
+        if not dry_run and ac_path.is_file():
+            ac_path = _resolve_auspice_config_for_metadata(
+                ac_path, adjusted_meta, trait_cols, work_dir
+            )
         if dry_run or ac_path.is_file():
             export_cmd += ["--auspice-config", str(ac_path)]
     lat_longs_rel = files_cfg.get("lat_longs")

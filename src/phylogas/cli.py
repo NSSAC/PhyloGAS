@@ -1159,12 +1159,23 @@ def cmd_nextstrain_build(args) -> int:
 
     if pathogen_recipe.backend == "generic_augur":
         augur_bin = getattr(args, "augur", None) or cfg.get("nextstrain.augur", default=None)
+        bench_dir = Path(
+            str(
+                cfg.get(
+                    "benchmark.outdir",
+                    default=f"{cfg.get('results_dir', default='results')}/05_benchmarks",
+                )
+            )
+        ).expanduser()
+        cand_variants = bench_dir / "allevents_variants.csv.xz"
+        variants_csv = cand_variants if cand_variants.is_file() else None
         try:
             return run_generic_augur_build(
                 stage_root_dir=stage_base,
                 arm_config_path=arm_cfg,
                 out_auspice_path=out_auspice,
                 build_results_dir=stage_base / "results" / f"{project}_{arm}",
+                variants_csv=variants_csv,
                 threads=int(args.threads or 4),
                 augur_bin=str(augur_bin) if augur_bin else None,
                 dry_run=bool(args.dry_run),
