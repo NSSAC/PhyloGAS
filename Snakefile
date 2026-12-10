@@ -612,6 +612,7 @@ elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
                 donor_date_min=cfg("seeds.donor_date_min", ""),
                 donor_date_max=cfg("seeds.donor_date_max", ""),
                 donor_window_days=cfg("seeds.donor_window_days", 21),
+                donor_max_window_days=cfg("seeds.donor_max_window_days", ""),
                 chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
             shell:
                 "phylogas prep-seeds --config {params.config} --mode local_fasta "
@@ -635,6 +636,7 @@ elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
                 donor_date_min=cfg("seeds.donor_date_min", ""),
                 donor_date_max=cfg("seeds.donor_date_max", ""),
                 donor_window_days=cfg("seeds.donor_window_days", 21),
+                donor_max_window_days=cfg("seeds.donor_max_window_days", ""),
                 chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
             shell:
                 "phylogas prep-seeds --config {params.config} --mode local_fasta "

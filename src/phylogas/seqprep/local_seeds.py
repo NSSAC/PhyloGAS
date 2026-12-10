@@ -34,7 +34,7 @@ from typing import Mapping
 from . import seed_qc as qc
 
 VALID_SEED_MODES = ("clustertracker", "local_fasta")
-VALID_SAMPLING_MODES = ("cycle", "random")
+VALID_SAMPLING_MODES = ("cycle", "random", "shuffle")
 VALID_DONOR_DATE_MODES = ("", "off", "auto", "window", "sliding")
 
 
@@ -294,6 +294,54 @@ def _filter_pool_by_date_window(
     return pool_list, 0
 
 
+def _partition_pool_for_sliding(
+    pool_list: list[tuple[str, str]],
+    donor_dates: Mapping[str, _dt.date],
+    target_dt: _dt.date,
+    win_lo: _dt.date,
+    win_hi: _dt.date,
+    outer_lo: _dt.date,
+    outer_hi: _dt.date,
+) -> tuple[
+    list[tuple[str, str]],
+    list[tuple[str, str]],
+    list[tuple[int, str, str]],
+]:
+    """Partition ``pool_list`` around ``target_dt`` into:
+      1. ``primary``: donors collected inside ``[win_lo, win_hi]``
+      2. ``shoulder``: donors collected inside ``[outer_lo, outer_hi]`` outside ``[win_lo, win_hi]``
+      3. ``dated_all``: ``(abs_gap_days_from_target, donor_id, seq)`` across all dated donors
+    """
+    primary: list[tuple[str, str]] = []
+    shoulder: list[tuple[str, str]] = []
+    dated_all: list[tuple[int, str, str]] = []
+    for did, dseq in pool_list:
+        base_id = did.split("__dup", 1)[0]
+        dt_val = donor_dates.get(did) or donor_dates.get(base_id)
+        if dt_val is None:
+            continue
+        gap = abs((dt_val - target_dt).days)
+        dated_all.append((gap, did, dseq))
+        if win_lo <= dt_val <= win_hi:
+            primary.append((did, dseq))
+        elif outer_lo <= dt_val <= outer_hi:
+            shoulder.append((did, dseq))
+    return primary, shoulder, dated_all
+
+
+def _draw_least_used(
+    candidates: list[tuple[str, str]],
+    pool_key: str,
+    used_counts: Counter[tuple[str, str]],
+    rng: random.Random,
+) -> tuple[str, str]:
+    """Uniformly draw among ``candidates`` carrying the minimum ``used_counts``
+    (equivalent to shuffled without-replacement passes with automatic reshuffle)."""
+    min_u = min(used_counts[(pool_key, rec[0])] for rec in candidates)
+    least = [rec for rec in candidates if used_counts[(pool_key, rec[0])] == min_u]
+    return rng.choice(least)
+
+
 def _load_donor_lineages(donor_lineages: Mapping[str, str] | str | Path | None) -> dict[str, str]:
     """Load optional ``donor_strain -> lineage/variant`` mapping from a dict or CSV/TSV."""
     if not donor_lineages:
@@ -545,6 +593,7 @@ def prepare_local_seeds(
     donor_date_min: str | None = None,
     donor_date_max: str | None = None,
     donor_window_days: int = 21,
+    donor_max_window_days: int | None = None,
     out_manifest: str | Path | bool | None = None,
     out_schedule: str | Path | None = None,
     out_qc_report: str | Path | None = None,
@@ -552,6 +601,8 @@ def prepare_local_seeds(
     num_seeds: int | None = None,
 ) -> dict[str, object]:
     """Validate local donor FASTA(s) and stage ``out_fasta`` for ``genetic_painter``."""
+    import sys
+
     sampling_norm = str(sampling or "cycle").strip().lower()
     if sampling_norm not in VALID_SAMPLING_MODES:
         raise ValueError(
@@ -563,12 +614,16 @@ def prepare_local_seeds(
             f"seeds.donor_date_mode is {donor_date_mode!r}; expected one of "
             f"{('off', 'window', 'sliding')}"
         )
-    min_dt = _parse_donor_date_value(donor_date_min) if donor_date_min else None
-    max_dt = _parse_donor_date_value(donor_date_max) if donor_date_max else None
-    if donor_date_min and min_dt is None:
-        raise ValueError(f"Invalid seeds.donor_date_min {donor_date_min!r}; expected YYYY-MM-DD")
-    if donor_date_max and max_dt is None:
-        raise ValueError(f"Invalid seeds.donor_date_max {donor_date_max!r}; expected YYYY-MM-DD")
+    dmin_raw = str(donor_date_min or "").strip()
+    dmax_raw = str(donor_date_max or "").strip()
+    dmin_is_auto = dmin_raw.lower() in ("", "auto", "none", "off", "false")
+    dmax_is_auto = dmax_raw.lower() in ("", "auto", "none", "off", "false")
+    min_dt = None if dmin_is_auto else _parse_donor_date_value(dmin_raw)
+    max_dt = None if dmax_is_auto else _parse_donor_date_value(dmax_raw)
+    if not dmin_is_auto and min_dt is None:
+        raise ValueError(f"Invalid seeds.donor_date_min {donor_date_min!r}; expected YYYY-MM-DD or 'auto'")
+    if not dmax_is_auto and max_dt is None:
+        raise ValueError(f"Invalid seeds.donor_date_max {donor_date_max!r}; expected YYYY-MM-DD or 'auto'")
     if min_dt and max_dt and min_dt > max_dt:
         raise ValueError(
             f"seeds.donor_date_min ({donor_date_min}) is after seeds.donor_date_max ({donor_date_max})"
@@ -577,12 +632,18 @@ def prepare_local_seeds(
         date_mode_norm = "window"
     elif date_mode_norm in ("", "auto"):
         date_mode_norm = "off"
-    if date_mode_norm == "sliding" and min_dt is None:
-        raise ValueError(
-            "seeds.donor_date_mode is 'sliding', which requires seeds.donor_date_min "
-            "(the reservoir anchor date corresponding to genetic_painter.start_tick)."
-        )
+
     half_win = max(1, int(donor_window_days or 21))
+    if donor_max_window_days is not None and str(donor_max_window_days).strip().lower() not in (
+        "",
+        "none",
+        "auto",
+        "off",
+        "false",
+    ):
+        max_half_win = max(half_win, int(donor_max_window_days))
+    else:
+        max_half_win = 2 * half_win
 
     qc_norm = str(qc_mode or "basic").strip().lower()
     if qc_norm == "nextclade":
@@ -664,16 +725,6 @@ def prepare_local_seeds(
             combined.extend(pools[k])
         pools["__default__"] = combined
 
-    if date_mode_norm == "window":
-        for pkey in list(pools.keys()):
-            filtered_p, fb_n = _filter_pool_by_date_window(pools[pkey], donor_dates, min_dt, max_dt)
-            if fb_n and pkey != "__default__":
-                print(
-                    f"  [note] pool '{pkey}' had 0 donors inside "
-                    f"[{min_dt or '-inf'}..{max_dt or '+inf'}]; using {fb_n} nearest dated donor(s)."
-                )
-            pools[pkey] = filtered_p
-
     if out_qc_report and all_qc_rows:
         qc.write_report(Path(out_qc_report), all_qc_rows)
 
@@ -696,17 +747,54 @@ def prepare_local_seeds(
             chains_csv=auto_chains,
         )
 
+    sim_start_dt = _parse_donor_date_value(start_date)
+    base_dt = sim_start_dt or _dt.date(2021, 1, 1)
+    if num_ticks is not None and int(num_ticks) > 0:
+        sim_span_days = max(0, int(num_ticks) - 1)
+    elif intros:
+        sim_span_days = max(0, int(max(x["tick"] for x in intros)) - int(min(x["tick"] for x in intros)))
+    else:
+        sim_span_days = 180
+
+    # Auto-resolve donor_date_min when omitted/"auto" in sliding mode (or explicit "auto" in window mode)
+    if date_mode_norm in ("sliding", "window") and min_dt is None and (
+        date_mode_norm == "sliding" or dmin_raw.lower() == "auto"
+    ):
+        all_dts = sorted(donor_dates.values())
+        if sim_start_dt is not None and all_dts[0] <= sim_start_dt <= all_dts[-1]:
+            min_dt = sim_start_dt
+        else:
+            min_dt = all_dts[int(0.05 * (len(all_dts) - 1))]
+        print(f"  [note] seeds.donor_date_min resolved automatically -> {min_dt.isoformat()}")
+
+    if dmax_raw.lower() == "auto" and min_dt is not None:
+        max_dt = min_dt + _dt.timedelta(days=sim_span_days)
+
+    if date_mode_norm == "window":
+        for pkey in list(pools.keys()):
+            filtered_p, fb_n = _filter_pool_by_date_window(pools[pkey], donor_dates, min_dt, max_dt)
+            if fb_n and pkey != "__default__":
+                print(
+                    f"  [note] pool '{pkey}' had 0 donors inside "
+                    f"[{min_dt or '-inf'}..{max_dt or '+inf'}]; using {fb_n} nearest dated donor(s)."
+                )
+            pools[pkey] = filtered_p
+
     schedule_matches: list[tuple[str, int]] | None = None
     if input_schedule and intros:
         schedule_matches = _bipartite_match_schedule_slots(intros, input_schedule)
 
     rng = random.Random(seed)
     pool_counters: Counter[str] = Counter()
+    used_counts: Counter[tuple[str, str]] = Counter()
+    n_shoulder_draws = 0
+    n_reuse_draws = 0
+    n_blackout_fallbacks = 0
+    max_blackout_gap_days = 0
     emitted: list[tuple[str, str]] = []
     schedule_counts: Counter[tuple[int, str]] = Counter()
     schedule_samples: Counter[tuple[int, str]] = Counter()
     manifest_rows: list[dict[str, object]] = []
-    base_dt = _dt.date.fromisoformat(str(start_date)[:10]) if start_date else _dt.date(2021, 1, 1)
 
     if intros:
         eff_anchor_tick = int(start_tick) if int(start_tick) > 0 else int(min(x["tick"] for x in intros))
@@ -728,16 +816,79 @@ def prepare_local_seeds(
                 win_hi = target_dt + _dt.timedelta(days=half_win)
                 if max_dt is not None and win_hi > max_dt:
                     win_hi = max_dt
-                cand_list, _ = _filter_pool_by_date_window(pool_list, donor_dates, win_lo, win_hi)
+                if sampling_norm == "shuffle":
+                    outer_lo = target_dt - _dt.timedelta(days=max_half_win)
+                    outer_hi = target_dt + _dt.timedelta(days=max_half_win)
+                    if max_dt is not None and outer_hi > max_dt:
+                        outer_hi = max_dt
+                    primary_cands, shoulder_cands, dated_all = _partition_pool_for_sliding(
+                        pool_list, donor_dates, target_dt, win_lo, win_hi, outer_lo, outer_hi
+                    )
+                    unused_primary = [
+                        rec for rec in primary_cands if used_counts[(pool_key, rec[0])] == 0
+                    ]
+                    if unused_primary:
+                        donor_id, donor_seq = rng.choice(unused_primary)
+                    else:
+                        unused_shoulder = [
+                            rec for rec in shoulder_cands if used_counts[(pool_key, rec[0])] == 0
+                        ]
+                        if unused_shoulder:
+                            donor_id, donor_seq = rng.choice(unused_shoulder)
+                            n_shoulder_draws += 1
+                        else:
+                            wrap_pool = primary_cands if primary_cands else shoulder_cands
+                            if wrap_pool:
+                                donor_id, donor_seq = _draw_least_used(
+                                    wrap_pool, pool_key, used_counts, rng
+                                )
+                                n_reuse_draws += 1
+                            elif dated_all:
+                                dated_all.sort(key=lambda x: x[0])
+                                fb_pool = [
+                                    (did, dseq)
+                                    for _, did, dseq in dated_all[: min(5, len(dated_all))]
+                                ]
+                                donor_id, donor_seq = _draw_least_used(
+                                    fb_pool, pool_key, used_counts, rng
+                                )
+                                chosen_gap = next(
+                                    g for g, did, _ in dated_all if did == donor_id
+                                )
+                                max_blackout_gap_days = max(max_blackout_gap_days, chosen_gap)
+                                n_blackout_fallbacks += 1
+                            else:
+                                donor_id, donor_seq = _draw_least_used(
+                                    pool_list, pool_key, used_counts, rng
+                                )
+                else:
+                    cand_list, fb_n = _filter_pool_by_date_window(
+                        pool_list, donor_dates, win_lo, win_hi
+                    )
+                    if fb_n:
+                        n_blackout_fallbacks += 1
+                    if sampling_norm == "random":
+                        donor_id, donor_seq = rng.choice(cand_list)
+                    else:
+                        pos = pool_counters[pool_key] % len(cand_list)
+                        pool_counters[pool_key] += 1
+                        donor_id, donor_seq = cand_list[pos]
             else:
                 cand_list = pool_list
+                if sampling_norm == "shuffle":
+                    if used_counts and min(used_counts[(pool_key, rec[0])] for rec in cand_list) > 0:
+                        n_reuse_draws += 1
+                    donor_id, donor_seq = _draw_least_used(
+                        cand_list, pool_key, used_counts, rng
+                    )
+                elif sampling_norm == "random":
+                    donor_id, donor_seq = rng.choice(cand_list)
+                else:
+                    pos = pool_counters[pool_key] % len(cand_list)
+                    pool_counters[pool_key] += 1
+                    donor_id, donor_seq = cand_list[pos]
 
-            if sampling_norm == "random":
-                donor_id, donor_seq = rng.choice(cand_list)
-            else:
-                pos = pool_counters[pool_key] % len(cand_list)
-                pool_counters[pool_key] += 1
-                donor_id, donor_seq = cand_list[pos]
+            used_counts[(pool_key, donor_id)] += 1
             rec_id = f"{donor_id}__intro{idx_i}_t{t_val}"
             emitted.append((rec_id, donor_seq))
 
@@ -773,10 +924,17 @@ def prepare_local_seeds(
         base_pool = pools["__default__"]
         target_n = int(num_seeds) if (num_seeds is not None and int(num_seeds) > 0) else len(base_pool)
         for idx_i in range(target_n):
-            if sampling_norm == "random":
+            if sampling_norm == "shuffle":
+                if used_counts and min(used_counts[("__default__", rec[0])] for rec in base_pool) > 0:
+                    n_reuse_draws += 1
+                donor_id, donor_seq = _draw_least_used(
+                    base_pool, "__default__", used_counts, rng
+                )
+            elif sampling_norm == "random":
                 donor_id, donor_seq = rng.choice(base_pool)
             else:
                 donor_id, donor_seq = base_pool[idx_i % len(base_pool)]
+            used_counts[("__default__", donor_id)] += 1
             rec_id = donor_id if target_n <= len(base_pool) else f"{donor_id}__seed{idx_i + 1}"
             emitted.append((rec_id, donor_seq))
             base_donor = donor_id.split("__dup", 1)[0]
@@ -837,6 +995,7 @@ def prepare_local_seeds(
                 d_iso = (base_dt + _dt.timedelta(days=(t_val - int(start_tick)))).isoformat()
                 w.writerow([t_val, d_iso, v_lbl, cnt, schedule_samples[(t_val, v_lbl)]])
 
+    n_unique_used = len({did.split("__dup", 1)[0] for _, did in used_counts if used_counts[(_, did)] > 0})
     summary = {
         "mode": "local_fasta",
         "sampling": sampling_norm,
@@ -845,6 +1004,7 @@ def prepare_local_seeds(
         "donor_date_min": min_dt.isoformat() if min_dt else None,
         "donor_date_max": max_dt.isoformat() if max_dt else None,
         "donor_window_days": half_win if date_mode_norm == "sliding" else None,
+        "donor_max_window_days": max_half_win if date_mode_norm == "sliding" else None,
         "donor_metadata": str(resolved_meta_path) if resolved_meta_path else None,
         "reference_length": ref_len,
         "n_donor_pools": len(pools),
@@ -852,11 +1012,22 @@ def prepare_local_seeds(
         or len(pools["__default__"]),
         "n_abm_introductions": len(intros),
         "n_emitted_seeds": len(emitted),
+        "n_unique_donors_used": n_unique_used,
+        "n_shoulder_draws": n_shoulder_draws,
+        "n_reuse_draws": n_reuse_draws,
+        "n_blackout_fallbacks": n_blackout_fallbacks,
+        "max_blackout_gap_days": max_blackout_gap_days,
         "schedule_paired": bool(schedule_matches is not None),
         "out_fasta": str(out_path),
         "out_manifest": str(manifest_path) if (manifest_path and manifest_rows) else None,
         "out_schedule": str(out_schedule) if (out_schedule and schedule_counts) else None,
     }
+    if n_blackout_fallbacks > 0:
+        print(
+            f"  [warn] {n_blackout_fallbacks} introduction(s) had 0 dated donors within "
+            f"+/-{max_half_win}d; fell back to nearest-dated donor (max gap: {max_blackout_gap_days}d).",
+            file=sys.stderr,
+        )
     date_banner = (
         f", date_filter={date_mode_norm}[{min_dt or '-inf'}..{max_dt or '+inf'}]"
         if date_mode_norm != "off"
@@ -864,7 +1035,7 @@ def prepare_local_seeds(
     )
     print(
         f"[prep-seeds local_fasta] Screened {summary['n_donors_accepted']} donor genome(s) "
-        f"(len={ref_len or len(emitted[0][1]):,} nt{date_banner}) -> wrote {len(emitted):,} "
-        f"seed record(s) to {out_path}"
+        f"(len={ref_len or len(emitted[0][1]):,} nt{date_banner}, sampling={sampling_norm}) "
+        f"-> wrote {len(emitted):,} seed record(s) ({n_unique_used:,} unique donors) to {out_path}"
     )
     return summary

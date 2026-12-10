@@ -131,20 +131,21 @@ seeds:
     spill: "{data_dir}/h5n1_concat/h5n1_concat_zoonotic_spill_donors.fasta"
     conf: "{data_dir}/h5n1_concat/h5n1_concat_human_mammal_conf_donors.fasta"
   # Donor collection-date metadata written by `phylogas extract-auspice-msa`.
-  # `donor_date_mode: "sliding"` maps ESCAPE's 169-day simulation span (ticks
-  # 41..209) onto a matching 6-month slice of real B3.13 reservoir evolution
-  # (2024-03-01..2024-08-31, +/- 21 days): keeps standing founder diversity at
-  # ~3 SNPs SD at any given week (vs. 15.3 SNPs SD across 2024-2025), keeps the
-  # 63 tick-92 conference introductions tightly contemporaneous (~2024-04-21),
-  # and leaves the full 5,203-genome 2024-2025 alignment in `align_fasta` intact
-  # for entropy training. (Use `donor_date_mode: "window"` for a static slice,
-  # or `"off"` for unrestricted sampling across all years.)
+  # `donor_date_mode: "sliding"` + `sampling: "shuffle"` maps ESCAPE's 169-day
+  # simulation span (ticks 41..209) onto real B3.13 reservoir evolution starting
+  # at `donor_date_min` (only a start date or "auto" is needed; `donor_date_max`
+  # is an optional ceiling). Deals unique in-window donors (+/- 21d) without
+  # replacement first, borrows on demand up to the hard-capped +/- 42d shoulder
+  # when a dense burst exhausts +/- 21d, and wraps around contemporaneously
+  # rather than leaping across seasonal gaps. Leaves all 5,203 genomes in
+  # `align_fasta` intact for entropy training.
   donor_metadata: "{data_dir}/h5n1_concat/h5n1_concat_donor_metadata.tsv"
   donor_date_mode: "sliding"
   donor_date_min: "2024-03-01"
-  donor_date_max: "2024-08-31"
+  donor_date_max: ""
   donor_window_days: 21
-  sampling: "random"
+  donor_max_window_days: 42
+  sampling: "shuffle"
   output_folder: "{data_dir}/h5n1_concat"
   insecure_download: false
   input_file: ""

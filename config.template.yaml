@@ -126,13 +126,15 @@ seeds:
   #   donor_metadata: ""        # optional TSV/CSV (strain,date[,num_date,...]); auto-detected
   #                             # beside `extract-auspice-msa` outputs when omitted
   #   donor_date_mode: "off"    # "off" | "window" ([min..max]) | "sliding" (min + tick_offset +/- window_days)
-  #   donor_date_min: ""        # YYYY-MM-DD (window lower bound, or sliding reservoir anchor date)
-  #   donor_date_max: ""        # YYYY-MM-DD (window upper bound / sliding ceiling)
-  #   donor_window_days: 21     # half-window (days) for `donor_date_mode: "sliding"`
+  #   donor_date_min: ""        # YYYY-MM-DD or "auto" (sliding anchor date; only start date needed!)
+  #   donor_date_max: ""        # optional YYYY-MM-DD or "auto" ceiling (omitted = advances for simulation span)
+  #   donor_window_days: 21     # primary half-window (days) for `donor_date_mode: "sliding"`
+  #   donor_max_window_days: 42 # hard-capped shoulder half-window (days; default 2 * donor_window_days)
+  #                             # used on demand by `sampling: "shuffle"` before contemporaneous wrap-around
   #   variant_schedule: ""      # optional input schedule (tick,date,variant,clusters,sample_count)
   #                             # to bipartite-match ABM chains and draw matching donor genomes
   #   write_variant_schedule: "auto"  # "auto" | true | false (emit benchmark.variant_schedule)
-  #   sampling: "cycle"         # "cycle" (round-robin) | "random" (with replacement)
+  #   sampling: "cycle"         # "cycle" (round-robin) | "random" (with replacement) | "shuffle" (least-used without replacement)
   #   require_aligned_length: true
   output_folder: "{data_dir}/importations/sequences"
   # Skip TLS verification when fetching the UCSC cluster TSV. The

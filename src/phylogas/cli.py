@@ -355,6 +355,14 @@ def cmd_prep_seeds(args) -> int:
         donor_win_days = int(
             _cfg_or_flag(cfg, "seeds.donor_window_days", getattr(args, "donor_window_days", None), 21) or 21
         )
+        donor_max_win_raw = _cfg_or_flag(
+            cfg, "seeds.donor_max_window_days", getattr(args, "donor_max_window_days", None), None
+        )
+        donor_max_win_days = (
+            int(donor_max_win_raw)
+            if donor_max_win_raw not in (None, "", "auto", "none", "off", "false")
+            else None
+        )
 
         out_sched = getattr(args, "out_schedule", None) or (
             resolve_generated_schedule_path(cfg) if cfg else None
@@ -391,6 +399,7 @@ def cmd_prep_seeds(args) -> int:
                 donor_date_min=str(donor_date_min) if donor_date_min else None,
                 donor_date_max=str(donor_date_max) if donor_date_max else None,
                 donor_window_days=donor_win_days,
+                donor_max_window_days=donor_max_win_days,
                 out_schedule=out_sched,
                 num_seeds=getattr(args, "num_seeds", None),
             )
@@ -1328,6 +1337,12 @@ def cmd_validate_config(args) -> int:
             fixes["donor seed metadata"] = (
                 "run `phylogas extract-auspice-msa` (or point seeds.donor_metadata at a strain/date TSV)"
             )
+        samp_cfg = str(cfg.get("seeds.sampling", default="cycle") or "cycle").strip().lower()
+        if samp_cfg not in ("cycle", "random", "shuffle"):
+            sys.exit(
+                f"ERROR: seeds.sampling is {samp_cfg!r}; "
+                "expected 'cycle', 'random', or 'shuffle'."
+            )
         dmode = str(cfg.get("seeds.donor_date_mode", default="") or "").strip().lower()
         if dmode not in ("", "off", "auto", "window", "sliding"):
             sys.exit(
@@ -1336,32 +1351,39 @@ def cmd_validate_config(args) -> int:
             )
         dmin = str(cfg.get("seeds.donor_date_min", default="") or "").strip()
         dmax = str(cfg.get("seeds.donor_date_max", default="") or "").strip()
-        if dmin or dmax or dmode in ("window", "sliding"):
+        dmin_auto = dmin.lower() in ("", "auto", "none", "off", "false")
+        dmax_auto = dmax.lower() in ("", "auto", "none", "off", "false")
+        if not dmin_auto or not dmax_auto or dmode in ("window", "sliding"):
             import datetime as _dt
 
             try:
-                dt_lo = _dt.date.fromisoformat(dmin[:10]) if dmin else None
-                dt_hi = _dt.date.fromisoformat(dmax[:10]) if dmax else None
+                dt_lo = None if dmin_auto else _dt.date.fromisoformat(dmin[:10])
+                dt_hi = None if dmax_auto else _dt.date.fromisoformat(dmax[:10])
             except ValueError as exc:
-                sys.exit(f"ERROR: invalid seeds.donor_date_min/max (expected YYYY-MM-DD): {exc}")
+                sys.exit(f"ERROR: invalid seeds.donor_date_min/max (expected YYYY-MM-DD or 'auto'): {exc}")
             if dt_lo and dt_hi and dt_lo > dt_hi:
                 sys.exit(
                     f"ERROR: seeds.donor_date_min ({dmin}) is after seeds.donor_date_max ({dmax})."
                 )
-            if dmode == "sliding" and dt_lo is None:
-                sys.exit(
-                    "ERROR: seeds.donor_date_mode is 'sliding' but seeds.donor_date_min is unset."
-                )
             eff_dmode = dmode if dmode in ("window", "sliding") else ("window" if (dt_lo or dt_hi) else "off")
             if eff_dmode != "off":
-                w_extra = (
-                    f" (±{cfg.get('seeds.donor_window_days', default=21)}d)"
-                    if eff_dmode == "sliding"
-                    else ""
+                win_d = int(cfg.get("seeds.donor_window_days", default=21) or 21)
+                mwin_raw = cfg.get("seeds.donor_max_window_days", default=None)
+                mwin_d = (
+                    max(win_d, int(mwin_raw))
+                    if mwin_raw not in (None, "", "auto", "none", "off", "false")
+                    else 2 * win_d
                 )
+                if eff_dmode == "sliding":
+                    sh_note = f", shoulder ±{mwin_d}d" if (samp_cfg == "shuffle" and mwin_d > win_d) else ""
+                    w_extra = f" (±{win_d}d{sh_note}, sampling={samp_cfg})"
+                else:
+                    w_extra = f" (sampling={samp_cfg})"
+                shown_lo = dmin if not dmin_auto else ("auto" if eff_dmode == "sliding" else "-inf")
+                shown_hi = dmax if not dmax_auto else ("+sim_span" if eff_dmode == "sliding" else "+inf")
                 print(
                     f"  [info] {'donor date filter':32s} {eff_dmode} "
-                    f"[{dmin or '-inf'} .. {dmax or '+inf'}]{w_extra}"
+                    f"[{shown_lo} .. {shown_hi}]{w_extra}"
                 )
 
     # Resolved rather than looked up directly: these are produced under one
@@ -3625,13 +3647,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Donor collection-date filter mode for --mode local_fasta "
                          "(config: seeds.donor_date_mode)")
     sp.add_argument("--donor-date-min", dest="donor_date_min", default=None,
-                    help="Earliest donor collection date YYYY-MM-DD (or sliding anchor date; "
+                    help="Earliest donor collection date YYYY-MM-DD or 'auto' (sliding anchor date; "
                          "config: seeds.donor_date_min)")
     sp.add_argument("--donor-date-max", dest="donor_date_max", default=None,
-                    help="Latest donor collection date YYYY-MM-DD (config: seeds.donor_date_max)")
+                    help="Optional latest donor collection date YYYY-MM-DD or 'auto' "
+                         "(config: seeds.donor_date_max)")
     sp.add_argument("--donor-window-days", dest="donor_window_days", type=int, default=None,
                     help="Half-window in days around target reservoir date for --donor-date-mode sliding "
                          "(config: seeds.donor_window_days; default 21)")
+    sp.add_argument("--donor-max-window-days", dest="donor_max_window_days", type=int, default=None,
+                    help="Hard-capped outer shoulder half-window in days when --sampling shuffle "
+                         "exhausts unique primary-window donors (config: seeds.donor_max_window_days; "
+                         "default 2 * donor_window_days)")
     sp.add_argument("--out-schedule", dest="out_schedule", default=None,
                     help="Optional output schedule CSV for --mode local_fasta")
     sp.add_argument("--reference", dest="reference", default=None,
@@ -3643,12 +3670,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--painted-prefix", dest="painted_prefix", default=None,
                     help="Exposure state prefix for root introductions (default: genetic_painter.painted_prefix)")
     sp.add_argument("--sampling", dest="sampling", default=None,
-                    choices=["cycle", "random"],
-                    help="How donor sequences are drawn across introductions (default: cycle)")
+                    choices=["cycle", "random", "shuffle"],
+                    help="How donor sequences are drawn across introductions: 'cycle' (round-robin), "
+                         "'random' (with replacement), or 'shuffle' (without-replacement least-used "
+                         "with bounded shoulder fallback)")
     sp.add_argument("--num-seeds", dest="num_seeds", type=int, default=None,
                     help="Explicit seed count to emit when no --graph is given")
     sp.add_argument("--seed", dest="seed", type=int, default=None,
-                    help="Random seed for --sampling random")
+                    help="Random seed for --sampling random / shuffle")
     sp.set_defaults(func=cmd_prep_seeds)
 
     # -- extract-auspice-msa ----------------------------------------------

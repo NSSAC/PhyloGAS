@@ -1220,3 +1220,102 @@ class TestBipartiteSeedPairingAndSeedVariantSource:
         slide_man = pd.read_csv(tmp_path / "slide_seed_manifest.csv", dtype={"alias_pid": str}).set_index("alias_pid")
         assert slide_man.loc["101.10", "donor_strain"] == "A/Cattle/Early/2024"
         assert slide_man.loc["202.135", "donor_strain"] == "A/Cattle/Mid/2024"
+
+    def test_sliding_shuffle_bounded_shoulder_and_seasonal_gap_guard(self, tmp_path):
+        """`sampling: 'shuffle'` deals unique primary-window donors first, borrows on demand
+        from the bounded shoulder (`donor_max_window_days`), and wraps contemporaneously inside
+        the primary window rather than leaping across a multi-month seasonal gap. Also verifies
+        start-date-only (`donor_date_min` without `donor_date_max`) and `donor_date_min: 'auto'`.
+        """
+        from phylogas.seqprep import local_seeds
+
+        # 3 primary donors around 2024-04-01 (+/-10d), 2 shoulder donors (+18d/+22d, inside +/-25d),
+        # and 4 post-gap donors 130 days away across a summer seasonal lull (2024-08-10..2024-08-15).
+        records = [
+            ("Core_1", "CAAAAAAAAA", "2024-03-28"),
+            ("Core_2", "CCAAAAAAAA", "2024-04-01"),
+            ("Core_3", "CCCAAAAAAA", "2024-04-05"),
+            ("Shoulder_1", "CCCCAAAAAA", "2024-04-19"),
+            ("Shoulder_2", "CCCCCAAAAA", "2024-04-23"),
+            ("PostGap_1", "GGGGGGGGGA", "2024-08-10"),
+            ("PostGap_2", "GGGGGGGGGC", "2024-08-11"),
+            ("PostGap_3", "GGGGGGGGGT", "2024-08-12"),
+            ("PostGap_4", "GGGGGGGGGG", "2024-08-13"),
+        ]
+        dfasta = tmp_path / "donors.fasta"
+        dfasta.write_text("".join(f">{sid}\n{seq}\n" for sid, seq, _ in records), encoding="utf-8")
+        dmeta = tmp_path / "donors_donor_metadata.tsv"
+        dmeta.write_text(
+            "strain\tdate\n" + "".join(f"{sid}\t{dt}\n" for sid, _, dt in records),
+            encoding="utf-8",
+        )
+
+        def _make_graph(n_intros: int) -> Path:
+            gp = tmp_path / f"abm_{n_intros}.csv"
+            rows = ["tick,pid,exit_state,contact_pid"] + [
+                f"10,{100 + i},E2_a,-1" for i in range(n_intros)
+            ]
+            gp.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            return gp
+
+        # 1. M=3 <= K_primary=3: strictly draws all 3 unique Core_* donors (0 duplicates, 0 shoulder)
+        s3 = local_seeds.prepare_local_seeds(
+            out_fasta=tmp_path / "s3_seed_sequences.fasta",
+            source_fasta=dfasta,
+            donor_metadata=dmeta,
+            donor_date_mode="sliding",
+            donor_date_min="2024-04-01",  # start-date only (no donor_date_max needed!)
+            donor_window_days=10,
+            donor_max_window_days=25,
+            sampling="shuffle",
+            graph_csv=_make_graph(3),
+            start_tick=10,
+            start_date="2027-01-10",
+            seed=7,
+        )
+        m3 = pd.read_csv(tmp_path / "s3_seed_manifest.csv")
+        assert set(m3["donor_strain"]) == {"Core_1", "Core_2", "Core_3"}
+        assert s3["n_shoulder_draws"] == 0
+        assert s3["n_reuse_draws"] == 0
+
+        # 2. M=5 == K_primary(3) + K_shoulder(2): uses all 3 Core + 2 Shoulder without replacement, 0 PostGap
+        s5 = local_seeds.prepare_local_seeds(
+            out_fasta=tmp_path / "s5_seed_sequences.fasta",
+            source_fasta=dfasta,
+            donor_metadata=dmeta,
+            donor_date_mode="sliding",
+            donor_date_min="2024-04-01",
+            donor_window_days=10,
+            donor_max_window_days=25,
+            sampling="shuffle",
+            graph_csv=_make_graph(5),
+            start_tick=10,
+            start_date="2027-01-10",
+            seed=7,
+        )
+        m5 = pd.read_csv(tmp_path / "s5_seed_manifest.csv")
+        assert set(m5["donor_strain"]) == {"Core_1", "Core_2", "Core_3", "Shoulder_1", "Shoulder_2"}
+        assert s5["n_unique_donors_used"] == 5
+        assert s5["n_shoulder_draws"] == 2
+        assert s5["n_reuse_draws"] == 0
+
+        # 3. M=7 > K_outer(5): wraps contemporaneously back into Core_* instead of leaping across seasonal gap!
+        s7 = local_seeds.prepare_local_seeds(
+            out_fasta=tmp_path / "s7_seed_sequences.fasta",
+            source_fasta=dfasta,
+            donor_metadata=dmeta,
+            donor_date_mode="sliding",
+            donor_date_min="auto",  # auto-anchors to 5th-percentile donor date (2024-03-28)
+            donor_window_days=10,
+            donor_max_window_days=26,
+            sampling="shuffle",
+            graph_csv=_make_graph(7),
+            start_tick=10,
+            start_date="2027-01-10",
+            seed=7,
+        )
+        m7 = pd.read_csv(tmp_path / "s7_seed_manifest.csv")
+        assert not any(d.startswith("PostGap_") for d in m7["donor_strain"])
+        assert s7["n_unique_donors_used"] == 5
+        assert s7["n_reuse_draws"] == 2
+        assert s7["n_blackout_fallbacks"] == 0
