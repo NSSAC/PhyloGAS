@@ -152,11 +152,17 @@ configurable one.
 #### Chain labels
 
 `benchmark.variant_source` chooses what a transmission chain's benchmark label
-means:
+means (see **[`docs/seeding_and_variants.md`](seeding_and_variants.md)** for how
+this pairs with founder sequence selection):
 
+* `seed` — take the sublineage / clade label directly from the founder genome
+  that `phylogas paint` placed onto that chain
+  (`<output_prefix>.seed_assignments.csv`), guaranteeing exact concordance
+  between painted genotypes and `variant_benchmark` truth labels.
 * `schedule` (default) — match each component against a real importation
-  schedule. The truth is **external to the simulation**, which is what makes
-  prevalence recovery a benchmark.
+  schedule (`tick,date,variant,clusters,sample_count`). The truth is **external
+  to the simulation**, which is what makes prevalence recovery a benchmark (and
+  allows overlaying counterfactual schedules without re-painting).
 * `simulation` — take the label from `root_source` (`spill` | `conf`) instead.
 
 `simulation` is the weaker benchmark, because the truth then comes from the
@@ -206,8 +212,12 @@ Two further assumptions worth checking for a new disease:
   changed together.
 * **The sequence side is separate.** Nothing on this page concerns genomes. A
   new pathogen needs its own entropy map, seed sequences and reference, and
-  the introduction count differs sharply — 124 ESCAPE introductions against
-  3,308 for VA Delta.
+  the introduction count differs sharply — 124–145 ESCAPE introductions against
+  3,308 for VA Delta. For pathogen-agnostic local FASTA seeding, Auspice v2 MSA
+  extraction (`phylogas extract-auspice-msa`), and choosing between bipartite
+  variant matching vs. sliding reservoir date filtering
+  (`seeds.donor_date_mode: "sliding"`), see
+  **[`docs/seeding_and_variants.md`](seeding_and_variants.md)**.
 
 ---
 

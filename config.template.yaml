@@ -109,6 +109,10 @@ variant:
 
 # ---------------------------------------------------------------------------
 # 3. Seed acquisition  (phylogas prep-seeds)
+#
+# Full guide comparing bipartite multi-variant schedule matching vs. sliding
+# reservoir date filtering (`donor_date_mode: "sliding"` + `sampling: "shuffle"`):
+#   docs/seeding_and_variants.md
 # ---------------------------------------------------------------------------
 seeds:
   # Seed acquisition mode:

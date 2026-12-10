@@ -284,6 +284,10 @@ sample sets get subset and built. List the valid ids with `scenarios-recipes`.
 SURS ignores the target, so its recipes are named by stride only (`1S__surs`,
 `4S__surs`); the older `4S-4_LL-P__surs` spelling still resolves.
 
+**Seeding & variant attribution routes.** PhyloGAS supports two orthogonal routes for supplying founder sequences (`seeds:`) and assigning ground-truth lineage labels (`benchmark.variant_source`) — see **[`docs/seeding_and_variants.md`](docs/seeding_and_variants.md)** for full details and YAML examples:
+- **Multi-variant / sublineage waves (`seed_pairing: "bipartite"` or `seeds.variant_schedule`, paired with `benchmark.variant_source: "seed"`):** Bipartite-matches ABM transmission chains `(first_tick, chain_size)` against scheduled `(tick, variant, sample_count)` slots so co-circulating sublineages (e.g., `AY.44` vs. `AY.103`) land on chains in matching proportions, and drives `variant_benchmark` directly from each chain's painted founder genome (`<output_prefix>.seed_assignments.csv`).
+- **Single-clade / zoonotic reservoirs (`seeds.donor_date_mode: "sliding"` + `seeds.sampling: "shuffle"`):** When all donors belong to a single clade spanning multiple years (e.g., H5N1 `B3.13` across `2024–2025`), lineage labels alone do not constrain standing founder diversity. Setting a reservoir start date (`donor_date_min: "2024-03-01"` or `"auto"`) maps each ABM introduction onto contemporaneous reservoir evolution (`±donor_window_days`), deals unique in-window donors without replacement first, borrows on demand up to a hard-capped shoulder (`±donor_max_window_days`) before wrapping around rather than crossing seasonal gaps, and preserves the full multi-year alignment in `genetic_painter.align_fasta` for site-entropy training.
+
 **Changing an upstream parameter.** Snakemake reruns a rule when its code or
 params change, but not when you delete an intermediate whose downstream
 targets already exist. To force a stage and everything after it, call
@@ -354,6 +358,8 @@ PhyloGAS/
 │       └── runner.py          #   batch drivers
 ├── docs/
 │   ├── benchmarks_and_metrics.md # canonical reference for recipes, flow, MRD, & clock metrics
+│   ├── seeding_and_variants.md   # bipartite variant matching vs sliding reservoir dates, & chain labelling
+│   ├── abm_platforms.md          # EpiHiper vs ESCAPE contract and adding a new simulator
 │   ├── clock_modes.md            # what each clock rate measures, and how to read them
 │   ├── abm_contribution.md       # two-way orthogonality identity (lambda, GI, s_path)
 │   ├── characterization/         # 5-state exp3 characterization report, tables, & SVG/PNG figures
