@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+import re
 import sys
 import gzip
 import lzma
 import pandas as pd
+
+_ALIAS_RE = re.compile(r"-[A-Za-z0-9_]+-(-?[0-9]+\.[0-9]+)/[0-9]{4}$")
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -89,11 +92,13 @@ def main():
                     header_id = line[1:].strip().split()[0]
 
                     # Match on the full strain ID, or on the alias_pid embedded
-                    # in it (USA/VA-EHip-{pid}.{tick}/{year}).
+                    # in it (<country>/<divAbbr>-<tag>-{pid}.{tick}/{year}).
                     hit = header_id in target_strains
-                    if not hit and target_aliases and "EHip-" in header_id:
-                        alias = header_id.split("EHip-")[1].rsplit("/", 1)[0]
-                        hit = alias in target_aliases or alias.split(".")[0] in target_aliases
+                    if not hit and target_aliases:
+                        m_al = _ALIAS_RE.search(header_id)
+                        if m_al:
+                            alias = m_al.group(1)
+                            hit = alias in target_aliases or alias.split(".")[0] in target_aliases
                     if hit:
                         keep_sequence = True
                         found_strains.add(header_id)

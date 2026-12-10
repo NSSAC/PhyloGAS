@@ -245,7 +245,10 @@ genetic_painter:
     division: "Texas"
     divisionAbbr: "TX"
     region: "North America"
-    date: "2024-01-01"
+    # Placed ~4 months prior to ESCAPE's synthetic 2027-01-16 wave start (matching
+    # the real ~4-month / ~17-SNP pre-March-2024 root offset of the B3.13 cattle
+    # MRCA) so TreeTime's timetree rooting is not stretched across a 2024->2027 gap.
+    date: "2026-09-15"
 
   emit_reference: false
   output_prefix: "{results_dir}/01_synthetic_genomes/{project_name}"

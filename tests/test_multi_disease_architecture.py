@@ -1339,3 +1339,52 @@ class TestBipartiteSeedPairingAndSeedVariantSource:
         for pool_name, pool_path in by_root.items():
             assert "{" not in pool_path, f"Unexpanded placeholder in {pool_name}: {pool_path}"
             assert pool_path.startswith("data/h5n1_concat/")
+
+    def test_resolve_pathogen_recipe_accepts_raw_snakemake_dict_and_benchmark_sequence_esc_ids(
+        self, tmp_path
+    ):
+        """Regression tests for the two Rivanna full-state ESCAPE snags:
+        1. `resolve_pathogen_recipe` must accept a raw Snakemake `dict` (without
+           raising `TypeError: dict.get() takes no keyword arguments`), resolving
+           `configs/va_escape.yaml` (`nextstrain.recipe: h5n1`, `backend: ""`) to
+           `backend == 'generic_augur'` so `Snakefile` never schedules `ncov_checkout`.
+        2. `runner.benchmark_sequence` must parse `-ESC-` strain headers
+           (`USA/VA-ESC-<pid>.<tick>/<year>`) rather than skipping non-`EHip-` IDs.
+        """
+        import yaml
+        from phylogas import nextstrain_recipes
+        from phylogas.benchmark import runner
+
+        repo = Path(__file__).resolve().parents[1]
+        raw_cfg = yaml.safe_load((repo / "configs/va_escape.yaml").read_text(encoding="utf-8"))
+        rec = nextstrain_recipes.resolve_pathogen_recipe(raw_cfg, repo)
+        assert rec.name == "h5n1"
+        assert rec.backend == "generic_augur"
+
+        # 2. benchmark_sequence on `-ESC-` FASTA headers
+        fa = tmp_path / "esc_painted.fasta"
+        fa.write_text(
+            ">USA/VA-ESC-1001.41/2027\nAAAAAAAAAA\n"
+            ">USA/VA-ESC-1002.45/2027\nCAAAAAAAAA\n"
+            ">USA/VA-ESC-1003.49/2027\nCCAAAAAAAA\n",
+            encoding="utf-8",
+        )
+        inf_csv = tmp_path / "allevents.csv"
+        inf_csv.write_text(
+            "alias_pid,alias_contact,exposure_tick\n"
+            "1001.41,-1,41\n"
+            "1002.45,1001.41,45\n"
+            "1003.49,1002.45,49\n",
+            encoding="utf-8",
+        )
+        out_div = tmp_path / "sequence_divergence.csv"
+        summary = runner.benchmark_sequence(
+            painted_fasta=str(fa),
+            infections=str(inf_csv),
+            out_csv=str(out_div),
+        )
+        row0 = summary.iloc[0]
+        assert int(row0["pairs_scored"]) == 2
+        assert float(row0["mean_substitutions"]) == pytest.approx(1.0)
+        assert int(row0["pairs_over_8"]) == 0
+        assert out_div.is_file()

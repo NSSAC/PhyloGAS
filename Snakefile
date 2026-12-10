@@ -971,16 +971,22 @@ if cfg("nextstrain.enabled", False):
 
     try:
         from phylogas.nextstrain_recipes import resolve_pathogen_recipe as _resolve_ns_recipe
-        _NS_RECIPE = _resolve_ns_recipe(config, Path(workflow.basedir))
+        _NS_RECIPE = _resolve_ns_recipe(
+            config,
+            Path(workflow.basedir),
+            recipe_override=(cfg("nextstrain.recipe", "ncov") or "ncov"),
+            recipe_dir_override=(cfg("nextstrain.recipe_dir", "") or None),
+            backend_override=(cfg("nextstrain.backend", "") or None),
+        )
         NS_BACKEND = _NS_RECIPE.backend
         NS_JSON_PREFIX = str(
             cfg("nextstrain.auspice_json_prefix", "") or _NS_RECIPE.auspice_json_prefix or "ncov"
         )
-    except Exception as _ns_exc:
-        if isinstance(_ns_exc, (FileNotFoundError, ValueError)):
-            raise WorkflowError(str(_ns_exc))
+    except ImportError:
         NS_BACKEND = str(cfg("nextstrain.backend", "workflow_repo") or "workflow_repo")
         NS_JSON_PREFIX = str(cfg("nextstrain.auspice_json_prefix", "ncov") or "ncov")
+    except Exception as _ns_exc:
+        raise WorkflowError(str(_ns_exc))
 
     NS_DIR    = cfg("nextstrain.dir", "")
     NS_STAGE  = cfg("nextstrain.stage_subdir", "data/phylogas")

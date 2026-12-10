@@ -95,13 +95,20 @@ def _parse_iso_date(val: str | None) -> _dt.date | None:
 
 
 def _alias_from_strain(strain: str) -> str | None:
-    """Extract ``{pid}.{tick}`` from ``USA/VA-EHip-{pid}.{tick}/{year}``."""
-    if not strain or "EHip-" not in strain:
+    """Extract ``{pid}.{tick}`` from ``<country>/<divAbbr>-<tag>-{pid}.{tick}/{year}``."""
+    from . import ids as _ids
+
+    if not strain:
         return None
-    try:
-        return strain.split("EHip-", 1)[1].rsplit("/", 1)[0]
-    except IndexError:
-        return None
+    parsed = _ids.parse_alias_from_strain(strain)
+    if parsed is not None:
+        return parsed
+    if "EHip-" in strain:
+        try:
+            return strain.split("EHip-", 1)[1].rsplit("/", 1)[0]
+        except IndexError:
+            return None
+    return None
 
 
 def _urbanicity_label(rucc_raw: str | None) -> str:

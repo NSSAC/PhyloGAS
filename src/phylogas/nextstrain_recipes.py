@@ -109,6 +109,45 @@ def read_fasta_records(path: str | Path) -> list[tuple[str, str]]:
     return records
 
 
+def _expand_dict_str(s: str, root_cfg: dict, _depth: int = 0) -> str:
+    import re
+
+    if _depth > 10 or "{" not in s:
+        return s
+
+    def _sub(m):
+        node = root_cfg
+        for part in m.group(1).split("."):
+            if not isinstance(node, dict) or part not in node:
+                return m.group(0)
+            node = node[part]
+        return str(node) if not isinstance(node, (dict, list)) else m.group(0)
+
+    out = re.sub(r"\{([a-zA-Z0-9_.]+)\}", _sub, s)
+    return out if out == s else _expand_dict_str(out, root_cfg, _depth + 1)
+
+
+def _cfg_get(cfg, dotted: str, default=None):
+    """Look up ``dotted`` from either a :class:`phylogas.config.Config` or a raw ``dict``."""
+    if cfg is None:
+        return default
+    if not isinstance(cfg, dict) and hasattr(cfg, "get"):
+        try:
+            return cfg.get(dotted, default=default)
+        except TypeError:
+            pass
+    if isinstance(cfg, dict):
+        node = cfg
+        for part in dotted.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return default
+            node = node[part]
+        if isinstance(node, str):
+            return _expand_dict_str(node, cfg)
+        return node
+    return default
+
+
 def resolve_pathogen_recipe(
     cfg,
     repo_root: Path,
@@ -122,12 +161,10 @@ def resolve_pathogen_recipe(
     ns_root = repo_root / "cfg" / "nextstrain"
     shared_dir = ns_root / "_shared"
 
-    raw_dir = recipe_dir_override or (
-        cfg.get("nextstrain.recipe_dir", default="") if cfg is not None else ""
-    )
+    raw_dir = recipe_dir_override or _cfg_get(cfg, "nextstrain.recipe_dir", "")
     raw_name = (
         recipe_override
-        or (cfg.get("nextstrain.recipe", default="ncov") if cfg is not None else "ncov")
+        or _cfg_get(cfg, "nextstrain.recipe", "ncov")
         or "ncov"
     )
     recipe_name = str(raw_name).strip()
@@ -159,7 +196,7 @@ def resolve_pathogen_recipe(
     if manifest_path.is_file():
         meta = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
 
-    cfg_backend = cfg.get("nextstrain.backend", default="") if cfg is not None else ""
+    cfg_backend = _cfg_get(cfg, "nextstrain.backend", "")
     backend = str(
         backend_override or cfg_backend or meta.get("backend") or "workflow_repo"
     ).strip().lower()
@@ -168,21 +205,19 @@ def resolve_pathogen_recipe(
             f"nextstrain.backend must be one of {VALID_BACKENDS}, got {backend!r}"
         )
 
-    cfg_repo = cfg.get("nextstrain.repo", default="") if cfg is not None else ""
+    cfg_repo = _cfg_get(cfg, "nextstrain.repo", "")
     repo = str(
         cfg_repo or meta.get("repo") or "https://github.com/nextstrain/ncov.git"
     ).strip()
 
-    cfg_prefix = (
-        cfg.get("nextstrain.auspice_json_prefix", default="") if cfg is not None else ""
-    )
+    cfg_prefix = _cfg_get(cfg, "nextstrain.auspice_json_prefix", "")
     auspice_prefix = str(
         cfg_prefix or meta.get("auspice_json_prefix") or "ncov"
     ).strip()
 
     default_virus = str(meta.get("default_virus") or "ncov").strip()
 
-    cfg_root = cfg.get("nextstrain.root_id", default="") if cfg is not None else ""
+    cfg_root = _cfg_get(cfg, "nextstrain.root_id", "")
     root_id = str(cfg_root or meta.get("root_id") or "").strip() or None
 
     if base_override:
@@ -219,12 +254,12 @@ def recipe_context_ids(
 
     # 1. Explicit nextstrain.context_ids in project config
     if cfg is not None:
-        raw_ctx = cfg.get("nextstrain.context_ids", default=None)
+        raw_ctx = _cfg_get(cfg, "nextstrain.context_ids", None)
         if isinstance(raw_ctx, (list, tuple, set)):
             for item in raw_ctx:
                 if item and str(item).strip():
                     out.add(str(item).strip())
-        raw_root = cfg.get("nextstrain.root_id", default=None)
+        raw_root = _cfg_get(cfg, "nextstrain.root_id", None)
         if raw_root and str(raw_root).strip():
             out.add(str(raw_root).strip())
 
@@ -251,7 +286,7 @@ def recipe_context_ids(
 
     # 3. First header ID of genetic_painter.reference_fasta when present on disk
     if cfg is not None:
-        ref_path = cfg.get("genetic_painter.reference_fasta", default=None)
+        ref_path = _cfg_get(cfg, "genetic_painter.reference_fasta", None)
         if ref_path and Path(str(ref_path)).is_file():
             try:
                 recs = read_fasta_records(ref_path)
@@ -305,7 +340,7 @@ def stage_recipe_assets_and_references(
 
     cfg_ctx = context_ids
     if cfg_ctx is None and cfg is not None:
-        raw_c = cfg.get("nextstrain.context_ids", default=None)
+        raw_c = _cfg_get(cfg, "nextstrain.context_ids", None)
         if isinstance(raw_c, (list, tuple)) and raw_c:
             cfg_ctx = [str(x).strip() for x in raw_c if str(x).strip()]
 
@@ -395,9 +430,7 @@ def stage_recipe_assets_and_references(
         )
 
     # Synthesize 1-record reference bundle from genetic_painter.reference_fasta + reference_location
-    ref_fa = reference_fasta or (
-        cfg.get("genetic_painter.reference_fasta", default=None) if cfg is not None else None
-    )
+    ref_fa = reference_fasta or _cfg_get(cfg, "genetic_painter.reference_fasta", None)
     if not ref_fa or not Path(str(ref_fa)).is_file():
         raise FileNotFoundError(
             f"Recipe {recipe.name!r} does not ship references_sequences.fasta / "
@@ -416,7 +449,7 @@ def stage_recipe_assets_and_references(
 
     loc = reference_location
     if loc is None and cfg is not None:
-        loc = cfg.get("genetic_painter.reference_location", default=None)
+        loc = _cfg_get(cfg, "genetic_painter.reference_location", None)
     if isinstance(loc, str) and loc.strip():
         loc = json.loads(loc)
     if not isinstance(loc, dict):
@@ -429,7 +462,7 @@ def stage_recipe_assets_and_references(
     ref_county = str(loc.get("county") or ref_division).strip()
     eff_virus = str(
         virus
-        or (cfg.get("pathogen.virus", default=None) if cfg is not None else None)
+        or _cfg_get(cfg, "pathogen.virus", None)
         or recipe.default_virus
         or "ncov"
     ).strip()

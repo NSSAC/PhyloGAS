@@ -351,6 +351,8 @@ def benchmark_sequence(
     # Stream the FASTA and keep only the genomes those pairs need. Holding
     # every painted genome needs ~30 kB each -- about 150 GB for a 5M-record
     # state -- which is what got these jobs killed.
+    from .. import ids as _ids
+
     needed = {c for c, _ in pairs} | {p for _, p in pairs}
     opener = lzma.open if painted_fasta.endswith(".xz") else \
         gzip.open if painted_fasta.endswith(".gz") else open
@@ -359,9 +361,9 @@ def benchmark_sequence(
     with opener(painted_fasta, "rt") as fh:
         for rec in SeqIO.parse(fh, "fasta"):
             n_read += 1
-            if "EHip-" not in rec.id:
+            key = _ids.parse_alias_from_strain(rec.id)
+            if key is None:
                 continue
-            key = rec.id.split("EHip-")[1].rsplit("/", 1)[0]
             if key in needed:
                 seqs[key] = str(rec.seq)
     print(f"  {n_read:,} painted sequences read, {len(seqs):,} needed for the pairs")

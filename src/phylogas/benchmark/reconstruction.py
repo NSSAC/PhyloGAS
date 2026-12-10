@@ -118,6 +118,11 @@ def alias_from_any_id(
         s = mapped
     if s in ref_ids or "Wuhan/Hu-1" in s or s.startswith("HOST_"):
         return None
+    from .. import ids as _ids
+
+    parsed = _ids.parse_alias_from_strain(s)
+    if parsed is not None:
+        return parsed
     if "EHip-" in s:
         tail = s.split("EHip-", 1)[1]
         return tail.split("/", 1)[0].strip()

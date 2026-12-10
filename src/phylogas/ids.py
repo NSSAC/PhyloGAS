@@ -40,7 +40,7 @@ PLATFORM_STRAIN_TAGS = {
     "epihiper": "EHip",
     "escape": "ESC",
 }
-_STRAIN_ALIAS_RE = re.compile(r"^[^/]+/[^/]+?-([0-9]+\.[0-9]+)/[0-9]{4}$")
+_STRAIN_ALIAS_RE = re.compile(r"(?:^|/)[^/]+-[A-Za-z0-9_]+-(-?[0-9]+\.[0-9]+)/[0-9]{4}$")
 
 
 def validate_strain_tag(tag: str) -> str:
@@ -65,8 +65,8 @@ def resolve_strain_tag(tag: str | None = None, abm_type: str | None = None) -> s
 
 
 def parse_alias_from_strain(strain: str) -> str | None:
-    """Extract ``'{pid}.{tick}'`` from ``'<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>'``."""
-    m = _STRAIN_ALIAS_RE.match(str(strain or "").strip())
+    """Extract ``'{pid}.{tick}'`` from ``'[prefix/]<country>/<divAbbr>-<tag>-<pid>.<tick>/<year>'``."""
+    m = _STRAIN_ALIAS_RE.search(str(strain or "").strip())
     return m.group(1) if m else None
 
 
