@@ -104,8 +104,20 @@ def getClas():
     parser.add_argument("--seed_fasta", type=str, default=None, nargs='?', dest="seed_fasta", required=False, help="path to seed file in FASTA format; defaults to align_fasta if not set")
     parser.add_argument("--seed_manifest", type=str, default=None, dest="seed_manifest",
                         help="CSV from `prep-seeds` naming the importation each seed record "
-                             "founds (strain, intro_date[, tick]). Given, the painter checks "
-                             "day by day that its importations match the seeds.")
+                             "founds (strain, intro_date[, tick, sublineage, sample_count]). "
+                             "Given, the painter checks or pairs importations against seeds.")
+    parser.add_argument("--seed_pairing", "--seed-pairing", type=str, default="day",
+                        dest="seed_pairing", choices=("day", "bipartite", "positional"),
+                        help="How seed records are paired to ABM root introductions (contact_pid == -1): "
+                             "'day' (default) pairs day-by-day using --seed_manifest; "
+                             "'bipartite' pairs by (tick, realized ABM chain size) vs. "
+                             "(tick, cluster sample_count) so large ABM chains receive large "
+                             "empirical clusters' founder genomes; 'positional' assigns record i to root i.")
+    parser.add_argument("--seed_schedule", "--seed-schedule", type=str, default=None,
+                        dest="seed_schedule",
+                        help="Optional importation/label schedule CSV (tick,date,variant,clusters,sample_count) "
+                             "driving `--seed_pairing bipartite` (or supplying sample_count when an older "
+                             "--seed_manifest lacks a sample_count column).")
     parser.add_argument("--strict_seed_pairing", action="store_true",
                         help="Exit instead of warning when --seed_manifest disagrees with "
                              "the importations.")
@@ -368,15 +380,102 @@ def _manifest_ticks(man, start_date, start_tick):
                               - pd.Timestamp(start_date)).dt.days
 
 
-def pair_seeds_by_day(import_ticks, records, manifest_path, start_date, start_tick):
+def _manifest_variant_map(manifest_path) -> dict[str, str]:
+    """Map ``strain -> sublineage/variant`` from a seed manifest CSV."""
+    import pandas as pd
+
+    if not manifest_path or not os.path.isfile(str(manifest_path)):
+        return {}
+    man = pd.read_csv(manifest_path)
+    if "strain" not in man.columns:
+        return {}
+    vcol = next((c for c in ("sublineage", "variant", "lineage", "clade") if c in man.columns), None)
+    if vcol is None:
+        return {}
+    out: dict[str, str] = {}
+    for s_val, v_val in zip(man["strain"].astype(str), man[vcol]):
+        s_clean = s_val.strip()
+        v_clean = "" if pd.isna(v_val) else str(v_val).strip()
+        if s_clean and v_clean:
+            out[s_clean] = v_clean
+    if "donor_strain" in man.columns:
+        for d_val, v_val in zip(man["donor_strain"].astype(str), man[vcol]):
+            d_clean = d_val.strip()
+            v_clean = "" if pd.isna(v_val) else str(v_val).strip()
+            if d_clean and v_clean and d_clean not in out:
+                out[d_clean] = v_clean
+    return out
+
+
+def compute_abm_chain_sizes(
+    transitions_to_paint,
+    start_tick: int = 0,
+    end_tick: int | None = None,
+    num_ticks: int | None = None,
+) -> dict[str, int]:
+    """Compute realized descendant chain size for every ABM root introduction
+    (``contact_pid == -1``) in one linear chronological pass over exposure rows.
+    """
+    if transitions_to_paint.empty:
+        return {}
+
+    ordered = transitions_to_paint[["pid", "contact_pid", "tick"]].sort_values("tick", kind="stable")
+    pids = ordered["pid"].to_numpy()
+    cons = ordered["contact_pid"].to_numpy()
+    ticks = ordered["tick"].to_numpy()
+
+    eff_end = end_tick
+    if eff_end is None and num_ticks is not None and len(ticks) > 0:
+        in_after_start = ticks[ticks >= start_tick]
+        min_t = int(in_after_start.min()) if len(in_after_start) > 0 else int(ticks.min())
+        eff_start = max(min_t, int(start_tick))
+        eff_end = eff_start + int(num_ticks) - 1
+
+    active_root: dict[int, str] = {}
+    sizes: dict[str, int] = {}
+    for p_raw, c_raw, t_raw in zip(pids, cons, ticks):
+        p_i = int(p_raw)
+        c_i = int(c_raw)
+        t_i = int(t_raw)
+        in_win = (t_i >= int(start_tick)) and (eff_end is None or t_i <= int(eff_end))
+        if c_i == -1:
+            al = _ids.alias_pid(p_i, t_i)
+            active_root[p_i] = al
+            if al not in sizes:
+                sizes[al] = 1
+            elif in_win:
+                sizes[al] += 1
+        else:
+            r_al = active_root.get(c_i)
+            if r_al is not None:
+                active_root[p_i] = r_al
+                if in_win:
+                    sizes[r_al] = sizes.get(r_al, 1) + 1
+    return sizes
+
+
+def _minmax_scale_1d(arr: np.ndarray) -> np.ndarray:
+    arr_f = np.asarray(arr, dtype=float)
+    if arr_f.size == 0:
+        return arr_f
+    lo = float(np.min(arr_f))
+    hi = float(np.max(arr_f))
+    if hi <= lo:
+        return np.zeros_like(arr_f, dtype=float)
+    return (arr_f - lo) / (hi - lo)
+
+
+def pair_seeds_by_day(import_ticks, records, manifest_path, start_date, start_tick, import_aliases=None):
     """Return seed records ordered so record i founds importation i, day by day.
 
     `import_ticks` are the ABM's importations in assignment (tick) order. Each
     takes the next unused seed listed for its own tick in the manifest. When
-    a day has more importations than seeds, the extra ones take the nearest
-    unused seed by date (and are counted). Seeds whose importation never
-    happened are left out. Records the manifest does not name are appended
-    at the end, as before.
+    the manifest carries explicit `alias_pid` bindings (written by `local_fasta`
+    mode), exact `alias_pid` matches take priority so same-day stratified pools
+    (e.g. `spill` vs. `conf`) never swap. When a day has more importations than
+    seeds, the extra ones take the nearest unused seed by date (and are counted).
+    Seeds whose importation never happened are left out. Records the manifest
+    does not name are appended at the end, as before.
     """
     import bisect
     import pandas as pd
@@ -384,6 +483,14 @@ def pair_seeds_by_day(import_ticks, records, manifest_path, start_date, start_ti
     man = pd.read_csv(manifest_path)
     by_id = {r.id: r for r in records}
     ticks = _manifest_ticks(man, start_date, start_tick).tolist()
+
+    alias_to_strain: dict[str, str] = {}
+    if import_aliases is not None and "alias_pid" in man.columns:
+        for al_val, st_val in zip(man["alias_pid"], man["strain"].astype(str)):
+            al_clean = "" if pd.isna(al_val) else str(al_val).strip()
+            if al_clean and st_val in by_id and al_clean not in alias_to_strain:
+                alias_to_strain[al_clean] = st_val
+
     queues = {}
     for strain, t in zip(man["strain"].astype(str), ticks):
         if strain in by_id:
@@ -400,12 +507,18 @@ def pair_seeds_by_day(import_ticks, records, manifest_path, start_date, start_ti
                     return s
         return None
 
-    for t in import_ticks:
-        q = queues.get(int(t), [])
-        pick = next((s for s in q if s not in used), None)
-        if pick is None:
-            pick = nearest_unused(int(t))
-            borrowed += pick is not None
+    aliases_iter = list(import_aliases) if import_aliases is not None else [None] * len(import_ticks)
+    for idx_k, t in enumerate(import_ticks):
+        al_k = aliases_iter[idx_k] if idx_k < len(aliases_iter) else None
+        exact = alias_to_strain.get(str(al_k)) if al_k is not None else None
+        if exact and exact not in used:
+            pick = exact
+        else:
+            q = queues.get(int(t), [])
+            pick = next((s for s in q if s not in used), None)
+            if pick is None:
+                pick = nearest_unused(int(t))
+                borrowed += pick is not None
         if pick is None:
             break
         used.add(pick)
@@ -418,6 +531,199 @@ def pair_seeds_by_day(import_ticks, records, manifest_path, start_date, start_ti
           + (f"; {unused:,} seed(s) unused (their importation never happened)"
              if unused else ""))
     return ordered + extra
+
+
+def pair_seeds_bipartite(
+    import_ticks,
+    import_aliases,
+    chain_sizes: dict[str, int],
+    records,
+    manifest_path=None,
+    schedule_path=None,
+    start_date="2021-01-01",
+    start_tick: int = 0,
+    time_weight: float = 0.7,
+    max_time_penalty_days: float = 90.0,
+):
+    """Pair seed genomes to ABM root chains via bipartite ``(tick, size)`` matching.
+
+    Two modes, using the same linear-sum assignment cost as ``assign-variants``:
+      1. **Schedule-driven** (when ``schedule_path`` is provided, or when an older
+         ``manifest_path`` has no ``sample_count`` column): unrolls ``schedule_path``
+         (``tick,date,variant,clusters,sample_count``) into target slots, matches
+         simulated chains ``(sim_tick, chain_size)`` to schedule slots, and picks
+         the nearest seed genome of each chain's matched ``variant``.
+      2. **Manifest-driven** (when ``manifest_path`` carries ``sample_count`` and
+         no overriding ``schedule_path`` is supplied): matches simulated chains
+         ``(sim_tick, chain_size)`` directly against candidate seed clusters
+         ``(seed_tick, sample_count)``, so large simulated chains receive the
+         actual founder genomes of large empirical clusters.
+
+    Returns ``(ordered_records, alias_to_matched_variant)``.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    if not import_ticks or not records:
+        return list(records), {}
+
+    by_id = {r.id: r for r in records}
+    man = pd.read_csv(manifest_path) if (manifest_path and os.path.isfile(str(manifest_path))) else None
+    var_map = _manifest_variant_map(manifest_path)
+
+    sim_ticks_arr = np.asarray(import_ticks, dtype=float)
+    sim_sizes_arr = np.asarray([int(chain_sizes.get(str(al), 1) or 1) for al in import_aliases], dtype=float)
+    norm_sim_sizes = _minmax_scale_1d(sim_sizes_arr)[:, np.newaxis]
+
+    has_man_sc = (
+        man is not None
+        and "strain" in man.columns
+        and "sample_count" in man.columns
+        and man["sample_count"].notna().any()
+    )
+    use_schedule = bool(schedule_path and os.path.isfile(str(schedule_path)))
+
+    if use_schedule:
+        sched_df = pd.read_csv(schedule_path)
+        req = {"tick", "variant", "clusters", "sample_count"}
+        missing = req - set(sched_df.columns)
+        if missing:
+            raise ValueError(
+                f"--seed_schedule {schedule_path} is missing columns: {', '.join(sorted(missing))}"
+            )
+        slots: list[tuple[int, str, float]] = []
+        for _, r in sched_df.iterrows():
+            nc = int(r["clusters"])
+            if nc <= 0:
+                continue
+            avg_sc = float(r["sample_count"]) / nc
+            for _ in range(nc):
+                slots.append((int(r["tick"]), str(r["variant"]).strip(), avg_sc))
+        if not slots:
+            return list(records), {}
+
+        slot_ticks = np.asarray([s[0] for s in slots], dtype=float)[np.newaxis, :]
+        norm_slot_sizes = _minmax_scale_1d(np.asarray([s[2] for s in slots], dtype=float))[np.newaxis, :]
+        tdiff = np.abs(sim_ticks_arr[:, np.newaxis] - slot_ticks)
+        scost = np.abs(norm_sim_sizes - norm_slot_sizes)
+        cost = (time_weight * (tdiff / float(max_time_penalty_days))) + ((1.0 - time_weight) * scost)
+        cost = np.where(tdiff > max_time_penalty_days, cost + 1000.0, cost)
+
+        r_ind, c_ind = linear_sum_assignment(cost)
+        matched_slot: dict[int, tuple[int, str]] = {
+            int(ri): (slots[int(cj)][0], slots[int(cj)][1])
+            for ri, cj in zip(r_ind, c_ind)
+        }
+        for ri in range(len(import_ticks)):
+            if ri not in matched_slot:
+                bj = int(np.argmin(cost[ri]))
+                matched_slot[ri] = (slots[bj][0], slots[bj][1])
+
+        # Build candidate seed pools indexed by sublineage/variant and tick
+        rec_ticks: dict[str, int] = {}
+        if man is not None and "strain" in man.columns:
+            mt = _manifest_ticks(man, start_date, start_tick).tolist()
+            for st_s, t_m in zip(man["strain"].astype(str), mt):
+                if st_s in by_id and st_s not in rec_ticks:
+                    rec_ticks[st_s] = int(t_m)
+        by_variant: dict[str, list[tuple[int, str]]] = {}
+        all_pool: list[tuple[int, str]] = []
+        for idx_r, rec in enumerate(records):
+            t_r = rec_ticks.get(rec.id, int(import_ticks[min(idx_r, len(import_ticks) - 1)]))
+            v_r = var_map.get(rec.id, "")
+            if v_r:
+                by_variant.setdefault(v_r, []).append((t_r, rec.id))
+            all_pool.append((t_r, rec.id))
+
+        used_ids: set[str] = set()
+        ordered_recs = []
+        alias_to_var: dict[str, str] = {}
+        reused_cnt = 0
+        fallback_var_cnt = 0
+
+        def _pick_closest(pool: list[tuple[int, str]], target_t: int, prefer_unused: bool = True) -> str | None:
+            if not pool:
+                return None
+            if prefer_unused:
+                cand = [(abs(t_p - target_t), sid) for t_p, sid in pool if sid not in used_ids]
+                if cand:
+                    cand.sort(key=lambda x: x[0])
+                    return cand[0][1]
+            cand_all = [(abs(t_p - target_t), sid) for t_p, sid in pool]
+            cand_all.sort(key=lambda x: x[0])
+            return cand_all[0][1]
+
+        for ri, (t_sim, al_sim) in enumerate(zip(import_ticks, import_aliases)):
+            _slot_t, want_var = matched_slot[ri]
+            vpool = by_variant.get(want_var, [])
+            chosen_sid = _pick_closest(vpool, int(t_sim), prefer_unused=True)
+            if chosen_sid is None:
+                fallback_var_cnt += 1
+                chosen_sid = _pick_closest(all_pool, int(t_sim), prefer_unused=True)
+            if chosen_sid in used_ids:
+                reused_cnt += 1
+            used_ids.add(chosen_sid)
+            ordered_recs.append(by_id[chosen_sid])
+            alias_to_var[str(al_sim)] = want_var or var_map.get(chosen_sid, "")
+
+        print(
+            f"    Seeds paired via schedule bipartite matching ({schedule_path}): "
+            f"{len(ordered_recs):,} chains paired across {len({v for v in alias_to_var.values() if v})} variant(s)"
+            + (f" ({reused_cnt:,} donor reuse(s))" if reused_cnt else "")
+            + (f" ({fallback_var_cnt:,} counterfactual variant(s) without matching seed sublineage)"
+               if fallback_var_cnt else "")
+        )
+        return ordered_recs, alias_to_var
+
+    if man is None or "strain" not in man.columns:
+        raise ValueError(
+            "--seed_pairing bipartite requires either --seed_manifest (with tick/intro_date "
+            "and sample_count) or --seed_schedule."
+        )
+
+    man_valid = man[man["strain"].astype(str).isin(by_id)].copy().reset_index(drop=True)
+    if man_valid.empty:
+        return list(records), {}
+
+    seed_ticks = _manifest_ticks(man_valid, start_date, start_tick).to_numpy(dtype=float)[np.newaxis, :]
+    if has_man_sc:
+        seed_sc = man_valid["sample_count"].fillna(1).to_numpy(dtype=float)
+    else:
+        seed_sc = np.ones(len(man_valid), dtype=float)
+    norm_seed_sizes = _minmax_scale_1d(seed_sc)[np.newaxis, :]
+
+    tdiff = np.abs(sim_ticks_arr[:, np.newaxis] - seed_ticks)
+    scost = np.abs(norm_sim_sizes - norm_seed_sizes)
+    cost = (time_weight * (tdiff / float(max_time_penalty_days))) + ((1.0 - time_weight) * scost)
+    cost = np.where(tdiff > max_time_penalty_days, cost + 1000.0, cost)
+
+    r_ind, c_ind = linear_sum_assignment(cost)
+    assigned_col: dict[int, int] = {int(ri): int(cj) for ri, cj in zip(r_ind, c_ind)}
+    reused_cnt = 0
+    for ri in range(len(import_ticks)):
+        if ri not in assigned_col:
+            assigned_col[ri] = int(np.argmin(cost[ri]))
+            reused_cnt += 1
+
+    vcol = next((c for c in ("sublineage", "variant", "lineage", "clade") if c in man_valid.columns), None)
+    ordered_recs = []
+    alias_to_var = {}
+    for ri, al_sim in enumerate(import_aliases):
+        cj = assigned_col[ri]
+        st_id = str(man_valid.loc[cj, "strain"])
+        ordered_recs.append(by_id[st_id])
+        if vcol is not None and pd.notna(man_valid.loc[cj, vcol]):
+            alias_to_var[str(al_sim)] = str(man_valid.loc[cj, vcol]).strip()
+        elif st_id in var_map:
+            alias_to_var[str(al_sim)] = var_map[st_id]
+
+    unused_n = max(0, len(man_valid) - len(set(assigned_col.values())))
+    print(
+        f"    Seeds paired via manifest bipartite matching: {len(ordered_recs):,} chains paired "
+        f"({len({v for v in alias_to_var.values() if v})} sublineage(s))"
+        + (f"; {reused_cnt:,} borrowed with replacement" if reused_cnt else "")
+        + (f"; {unused_n:,} seed(s) unused" if unused_n else "")
+    )
+    return ordered_recs, alias_to_var
 
 
 def check_seed_pairing(import_ticks, record_ids, manifest_path, start_date, start_tick):
@@ -1056,9 +1362,35 @@ def generate_sequences(args):
     with _seed_open(seed_path, 'rt') as _seed_handle:
         align_seed_records = list(SeqIO.parse(_seed_handle, 'fasta'))  # Read once
     print(f"  Loaded {len(align_seed_records):,} seed sequences from {seed_path}")
-    if args.seed_manifest:
+
+    import_ticks_list = seed_df["tick"].astype(int).tolist()
+    import_aliases_list = [
+        _ids.alias_pid(p, t) for p, t in zip(seed_df["pid"], seed_df["tick"])
+    ]
+    pairing_mode = str(getattr(args, "seed_pairing", "day") or "day").strip().lower()
+    chain_sizes_map = compute_abm_chain_sizes(
+        transitions_to_paint,
+        start_tick=args.start_tick,
+        end_tick=args.end_tick,
+        num_ticks=args.num_ticks,
+    )
+    manifest_var_map = _manifest_variant_map(args.seed_manifest)
+    paired_variant_by_alias: dict[str, str] = {}
+
+    if pairing_mode == "bipartite":
+        align_seed_records, paired_variant_by_alias = pair_seeds_bipartite(
+            import_ticks=import_ticks_list,
+            import_aliases=import_aliases_list,
+            chain_sizes=chain_sizes_map,
+            records=align_seed_records,
+            manifest_path=args.seed_manifest,
+            schedule_path=getattr(args, "seed_schedule", None),
+            start_date=args.start_date,
+            start_tick=args.start_tick,
+        )
+    elif pairing_mode == "day" and args.seed_manifest:
         n_bad = check_seed_pairing(
-            seed_df["tick"].astype(int).tolist(),
+            import_ticks_list,
             [r.id for r in align_seed_records],
             args.seed_manifest, args.start_date, args.start_tick)
         if n_bad and args.strict_seed_pairing:
@@ -1071,8 +1403,9 @@ def generate_sequences(args):
         # records to line up with the importations day by day; a day's
         # unused seed is left out.
         align_seed_records = pair_seeds_by_day(
-            seed_df["tick"].astype(int).tolist(), align_seed_records,
-            args.seed_manifest, args.start_date, args.start_tick)
+            import_ticks_list, align_seed_records,
+            args.seed_manifest, args.start_date, args.start_tick,
+            import_aliases=import_aliases_list)
 
     # Assign seed sequences
     seed_pids = seed_df["pid"].tolist()
@@ -1087,6 +1420,7 @@ def generate_sequences(args):
 
     temp_seed_seqs = {}
     seed_seq_dict = {}
+    seed_assignment_rows = []
     # Sequences are stored as 1-byte ASCII ('S1') rather than numpy's default
     # 4-byte UCS-4 ('<U1'). This cuts resident memory per genome from 117 KB to
     # 29 KB and makes the FASTA conversion ~190x faster (tobytes() vs
@@ -1100,10 +1434,33 @@ def generate_sequences(args):
         if i >= M:
             break
         infection_id = _ids.alias_pid(pid_val, tick)
+        rec_i = align_seed_records[i]
         temp_seed_seqs[infection_id] = np.frombuffer(
-            str(align_seed_records[i].seq).encode('ascii'), dtype='S1'
+            str(rec_i.seq).encode('ascii'), dtype='S1'
         )
-        seed_seq_dict[infection_id] = align_seed_records[i]
+        seed_seq_dict[infection_id] = rec_i
+        s_var = (
+            paired_variant_by_alias.get(infection_id)
+            or manifest_var_map.get(rec_i.id)
+            or manifest_var_map.get(rec_i.id.split("__intro", 1)[0])
+            or ""
+        )
+        seed_assignment_rows.append({
+            "alias_pid": infection_id,
+            "sim_pid": int(pid_val),
+            "sim_tick": int(tick),
+            "chain_size": int(chain_sizes_map.get(infection_id, 1) or 1),
+            "real_strain": rec_i.id,
+            "seed_variant": s_var,
+        })
+
+    seed_assign_path = f"{args.output_prefix}.seed_assignments.csv"
+    os.makedirs(os.path.dirname(os.path.abspath(seed_assign_path)), exist_ok=True)
+    pd.DataFrame(
+        seed_assignment_rows,
+        columns=["alias_pid", "sim_pid", "sim_tick", "chain_size", "real_strain", "seed_variant"],
+    ).to_csv(seed_assign_path, index=False)
+    print(f"  Wrote {len(seed_assignment_rows):,} founder seed assignment(s) -> {seed_assign_path}")
 
     # Loudly report any importation that could not be given a genome. Each one
     # is silently dropped from the output AND orphans every downstream

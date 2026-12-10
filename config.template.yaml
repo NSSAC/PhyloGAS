@@ -122,6 +122,10 @@ seeds:
   #   source_fasta_by_root_source:
   #     spill: "{data_dir}/pathogen/zoonotic_spill_seeds.fasta"
   #     conf:  "{data_dir}/pathogen/human_travel_seeds.fasta"
+  #   donor_lineages: ""        # optional CSV/TSV (strain,sublineage) labelling donor records
+  #   variant_schedule: ""      # optional input schedule (tick,date,variant,clusters,sample_count)
+  #                             # to bipartite-match ABM chains and draw matching donor genomes
+  #   write_variant_schedule: "auto"  # "auto" | true | false (emit benchmark.variant_schedule)
   #   sampling: "cycle"         # "cycle" (round-robin) | "random" (with replacement)
   #   require_aligned_length: true
   output_folder: "{data_dir}/importations/sequences"
@@ -344,6 +348,19 @@ genetic_painter:
   # <data_dir>/<state>/seeds, so a different state or lineage needs no edit
   # here; point it at a staged file if you have one.
   seed_fasta: "{seeds.output_folder}/{population.state_name}_B_1_617_2_seed_sequences.fasta"
+  # How founder seed genomes are paired to ABM root introductions (contact_pid == -1):
+  #   day        (default) pair day-by-day using the seed manifest's intro_date / tick.
+  #   bipartite  pair by (tick, realized ABM chain size) vs. (tick, empirical cluster
+  #              sample_count) so large ABM chains receive the actual founder genomes
+  #              of large real-world clusters. Pair with `benchmark.variant_source: "seed"`
+  #              so `variant_benchmark` inherits those exact founder lineages (100%
+  #              genome-to-label concordance, single bipartite match).
+  #   positional assign seed record i to tick-sorted root introduction i directly.
+  seed_pairing: "day"
+  # Optional explicit importation/label schedule CSV (tick,date,variant,clusters,sample_count)
+  # driving `seed_pairing: "bipartite"`. Leave empty to use the seed manifest's own
+  # per-cluster `(tick, sublineage, sample_count)` rows directly.
+  seed_schedule: ""
   # Used only to emit the reference as the first output record (see
   # emit_reference). The ancestral genomes come from seed_fasta, not from here.
   reference_fasta: "{data_dir}/reference/reference.fasta"
@@ -695,19 +712,21 @@ benchmark:
   # Matching strategy for `phylogas assign-variants`: bipartite | temporal
   variant_mode: "bipartite"
 
-  # Where each transmission chain's benchmark label comes from.
+  # Where each transmission chain's benchmark label (`variant_benchmark`) comes from:
   #
-  #   schedule    (default) match components against variant_schedule below.
-  #               The truth is EXTERNAL to the simulation, which is what makes
-  #               prevalence recovery a benchmark rather than a self-check.
+  #   schedule    (default) post-hoc match of components against `variant_schedule`
+  #               below (bipartite or temporal), independent of painted genomes.
+  #               Best when overlaying a counterfactual prevalence profile (e.g.
+  #               XBB/JN.1 over a Delta epidemic) without repainting.
+  #   seed        derive each component's label directly from the founder seed
+  #               genome (`real_strain` / `seed_variant`) that painted its root
+  #               index case (`<output_prefix>.seed_assignments.csv`).
+  #               Combine with `genetic_painter.seed_pairing: "bipartite"` to get
+  #               BOTH empirical takeoff stability AND 100% genome-to-label agreement
+  #               (avoiding two separate bipartite matches).
   #   simulation  take the label from the simulation's own chain attribution
   #               (ESCAPE's `root_source`: spill | conf), read from the chain
   #               sidecar `phylogas ingest-abm` writes.
-  #
-  # "simulation" is the weaker benchmark -- the label comes from the thing
-  # being scored -- and not every simulation states one, so a config using it
-  # is less portable. Prefer it only when the question really is "can
-  # surveillance recover the mix of introduction types this run produced".
   variant_source: "schedule"
 
   # Schedule whose `variant` column becomes each transmission chain's

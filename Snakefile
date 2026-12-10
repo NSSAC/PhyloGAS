@@ -202,6 +202,7 @@ _COMP         = cfg("genetic_painter.compression", "xz")
 _EXT          = {"xz": ".xz", "bgzf": ".gz"}.get(_COMP, "")
 PAINTED_FASTA = f"{PAINT_PREFIX}.sequences.fasta{_EXT}"
 PAINTED_META  = f"{PAINT_PREFIX}.metadata.tsv{_EXT}"
+SEED_ASSIGNMENTS = f"{PAINT_PREFIX}.seed_assignments.csv"
 
 LINELIST      = cfg("ascertainment.output", f"{RESULTS}/02_simulated_linelists/linelist.csv")
 SAMPLE_DIR    = cfg("sampling.outdir", f"{RESULTS}/03_sampled_datasets")
@@ -494,6 +495,26 @@ if _SEED_MODE not in ("clustertracker", "local_fasta"):
 
 _LOCAL_SEED_SOURCE = str(cfg("seeds.source_fasta", "") or "").strip()
 _LOCAL_SEED_BY_ROOT = cfg("seeds.source_fasta_by_root_source", None) or {}
+_LOCAL_SEED_IN_SCHED = str(cfg("seeds.variant_schedule", "") or "").strip()
+_LOCAL_SEED_DONOR_LIN = str(cfg("seeds.donor_lineages", "") or "").strip()
+
+try:
+    from phylogas.config import resolve_generated_schedule_path as _resolve_gen_sched
+    _GENERATED_VARIANT_SCHEDULE = _resolve_gen_sched(config, expand=_expand)
+except ImportError:                     # pragma: no cover
+    _GENERATED_VARIANT_SCHEDULE = None
+
+# Do not add a rule producing the seed FASTA (or schedule) when both already
+# sit on disk as primary inputs unless an upstream input changed -- wait: for
+# clustertracker, if genetic_painter.seed_fasta and _GENERATED_VARIANT_SCHEDULE
+# specify the exact same path (degenerate), dedup cleanly:
+if (
+    _GENERATED_VARIANT_SCHEDULE
+    and str(cfg("genetic_painter.seed_fasta", "") or "")
+    and os.path.normpath(_GENERATED_VARIANT_SCHEDULE)
+    == os.path.normpath(str(cfg("genetic_painter.seed_fasta", "")))
+):
+    _GENERATED_VARIANT_SCHEDULE = None
 
 
 def _local_seed_inputs(wildcards):
@@ -506,65 +527,107 @@ def _local_seed_inputs(wildcards):
         for k, v in sorted(_LOCAL_SEED_BY_ROOT.items()):
             if v:
                 ins[f"pool_{k}"] = str(v)
+    if _LOCAL_SEED_IN_SCHED and _LOCAL_SEED_IN_SCHED.lower() not in ("none", "off", "false"):
+        ins["input_schedule"] = _LOCAL_SEED_IN_SCHED
+    if _LOCAL_SEED_DONOR_LIN and _LOCAL_SEED_DONOR_LIN.lower() not in ("none", "off", "false"):
+        ins["donor_lineages"] = _LOCAL_SEED_DONOR_LIN
     return ins
 
 
 if _SEED_MODE == "clustertracker":
 
-    rule prep_seeds:
-        """Fetch seed sequences for the variant of interest and build a schedule.
+    if _GENERATED_VARIANT_SCHEDULE:
 
-        Seed QC (seeds.qc: nextclade) wants nextclade from the ncov checkout, but
-        that is deliberately NOT declared as an input. Seeds are long-lived and
-        the checkout is not: making it a dependency would re-fetch every seed
-        whenever the checkout was re-cloned, changing the seed FASTA and forcing
-        a repaint. slurm/prepare_inputs.sh runs `phylogas ncov-checkout` before
-        Snakemake, so it is there in practice; when it is not, the screen says so
-        and falls back (see seqprep/seed_qc.py).
-        """
-        output:
-            # The seed FASTA, not the folder that holds it. All five states write
-            # their own state-prefixed files into one shared seeds directory, and
-            # Snakemake deletes a directory() output before the rule runs -- so a
-            # directory output here would take the other four states' seeds with
-            # it the moment any one state's seeds needed regenerating.
-            seeds=cfg("genetic_painter.seed_fasta"),
-        params:
-            folder=cfg("seeds.output_folder", "data/importations/sequences"),
-            state=cfg("population.state_name", "Virginia"),
-            pango=cfg("variant.pango", "B.1.617.2"),
-            outlier=cfg("seeds.outlier_method", "none"),
-            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
-            # Absolute ticks come from the ABM's own config, so the seed schedule
-            # and the EpiHiper output share one calendar.
-            abm_arg=(f" --abm-config {cfg('abm.config')}" if cfg("abm.config", "") else ""),
-        shell:
-            "phylogas prep-seeds --config {params.config} "
-            "--state {params.state} --pango {params.pango} "
-            "--outlier-method {params.outlier} --seed-mode "
-            "--output-folder {params.folder}{params.abm_arg}"
+        rule prep_seeds:
+            """Fetch seed sequences for the variant of interest and build a schedule."""
+            output:
+                seeds=cfg("genetic_painter.seed_fasta"),
+                schedule=_GENERATED_VARIANT_SCHEDULE,
+            params:
+                folder=cfg("seeds.output_folder", "data/importations/sequences"),
+                state=cfg("population.state_name", "Virginia"),
+                pango=cfg("variant.pango", "B.1.617.2"),
+                outlier=cfg("seeds.outlier_method", "none"),
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+                abm_arg=(f" --abm-config {cfg('abm.config')}" if cfg("abm.config", "") else ""),
+            shell:
+                "phylogas prep-seeds --config {params.config} "
+                "--state {params.state} --pango {params.pango} "
+                "--outlier-method {params.outlier} --seed-mode "
+                "--output-folder {params.folder}{params.abm_arg}"
+
+    else:
+
+        rule prep_seeds:
+            """Fetch seed sequences for the variant of interest and build a schedule.
+
+            Seed QC (seeds.qc: nextclade) wants nextclade from the ncov checkout, but
+            that is deliberately NOT declared as an input. Seeds are long-lived and
+            the checkout is not: making it a dependency would re-fetch every seed
+            whenever the checkout was re-cloned, changing the seed FASTA and forcing
+            a repaint. slurm/prepare_inputs.sh runs `phylogas ncov-checkout` before
+            Snakemake, so it is there in practice; when it is not, the screen says so
+            and falls back (see seqprep/seed_qc.py).
+            """
+            output:
+                seeds=cfg("genetic_painter.seed_fasta"),
+            params:
+                folder=cfg("seeds.output_folder", "data/importations/sequences"),
+                state=cfg("population.state_name", "Virginia"),
+                pango=cfg("variant.pango", "B.1.617.2"),
+                outlier=cfg("seeds.outlier_method", "none"),
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+                abm_arg=(f" --abm-config {cfg('abm.config')}" if cfg("abm.config", "") else ""),
+            shell:
+                "phylogas prep-seeds --config {params.config} "
+                "--state {params.state} --pango {params.pango} "
+                "--outlier-method {params.outlier} --seed-mode "
+                "--output-folder {params.folder}{params.abm_arg}"
 
 elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
     # When seeds.mode is 'local_fasta' and a donor pool is configured via
     # seeds.source_fasta (or seeds.source_fasta_by_root_source), expand and
     # screen one seed genome per ABM root introduction into genetic_painter.seed_fasta.
-    # If neither donor key is set, genetic_painter.seed_fasta is treated as an
-    # already-present primary input file on disk (no rule claims to overwrite it).
-    rule prep_seeds:
-        """Screen local donor FASTA(s) and pair one seed genome per ABM root introduction."""
-        input:
-            unpack(_local_seed_inputs),
-        output:
-            seeds=cfg("genetic_painter.seed_fasta"),
-        params:
-            config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
-            sampling=cfg("seeds.sampling", "cycle"),
-            seed=cfg("random_seed", 42),
-            painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
-            chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
-        shell:
-            "phylogas prep-seeds --config {params.config} --mode local_fasta "
-            "--graph {input.graph}{params.chains_arg} --out {output.seeds}"
+    # When `benchmark.variant_schedule` points to a generated schedule path
+    # (rather than a pre-existing static overlay CSV), declare `schedule` in
+    # `output:` as well so Snakemake wires `prep_seeds -> assign_variants`.
+    if _GENERATED_VARIANT_SCHEDULE:
+
+        rule prep_seeds:
+            """Screen local donor FASTA(s), pair one seed genome per ABM root introduction, and write variant schedule."""
+            input:
+                unpack(_local_seed_inputs),
+            output:
+                seeds=cfg("genetic_painter.seed_fasta"),
+                schedule=_GENERATED_VARIANT_SCHEDULE,
+            params:
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+                sampling=cfg("seeds.sampling", "cycle"),
+                seed=cfg("random_seed", 42),
+                painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+                chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
+            shell:
+                "phylogas prep-seeds --config {params.config} --mode local_fasta "
+                "--graph {input.graph}{params.chains_arg} --out {output.seeds} "
+                "--out-schedule {output.schedule}"
+
+    else:
+
+        rule prep_seeds:
+            """Screen local donor FASTA(s) and pair one seed genome per ABM root introduction."""
+            input:
+                unpack(_local_seed_inputs),
+            output:
+                seeds=cfg("genetic_painter.seed_fasta"),
+            params:
+                config=workflow.configfiles[0] if workflow.configfiles else "config.yaml",
+                sampling=cfg("seeds.sampling", "cycle"),
+                seed=cfg("random_seed", 42),
+                painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+                chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
+            shell:
+                "phylogas prep-seeds --config {params.config} --mode local_fasta "
+                "--graph {input.graph}{params.chains_arg} --out {output.seeds}"
 
 
 
@@ -625,6 +688,22 @@ rule train_entropy:
 # --------------------------------------------------------------------------
 # Stage 2: the Genetic Painter
 # --------------------------------------------------------------------------
+_PAINTER_SEED_PAIRING = str(cfg("genetic_painter.seed_pairing", "day") or "day").strip().lower()
+if _PAINTER_SEED_PAIRING not in ("day", "bipartite", "positional"):
+    raise WorkflowError(
+        f"genetic_painter.seed_pairing is {_PAINTER_SEED_PAIRING!r}; "
+        f"expected 'day' (default), 'bipartite', or 'positional'."
+    )
+_PAINTER_SEED_SCHEDULE = str(cfg("genetic_painter.seed_schedule", "") or "").strip()
+
+
+def _painter_extra_inputs(wildcards):
+    ins = dict(_seed_manifest_input(wildcards))
+    if _PAINTER_SEED_SCHEDULE and _PAINTER_SEED_SCHEDULE.lower() not in ("none", "off", "false"):
+        ins["seed_schedule"] = _PAINTER_SEED_SCHEDULE
+    return ins
+
+
 rule paint_network:
     """Overlay evolving viral genomes onto the EpiHiper transmission network.
 
@@ -635,7 +714,7 @@ rule paint_network:
         # unpack() is positional, so it must precede the keyword inputs.
         # Regenerated seeds must repaint: the manifest says which importation
         # each record founds, so a new one can change every pairing.
-        unpack(_seed_manifest_input),
+        unpack(_painter_extra_inputs),
         thresholds=THRESHOLD,
         probmatrix=PROBMATRIX,
         graph=GRAPH,
@@ -643,6 +722,7 @@ rule paint_network:
     output:
         fasta=PAINTED_FASTA,
         metadata=PAINTED_META,
+        seed_assignments=SEED_ASSIGNMENTS,
     threads: cfg("genetic_painter.compression_threads", 8) or 1
     resources:
         mem_mb=cfg("resources.paint_mem_mb", 64000),
@@ -657,6 +737,8 @@ rule paint_network:
         num_ticks=cfg("genetic_painter.num_ticks"),
         start_date=cfg("genetic_painter.start_date"),
         painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+        seed_pairing=_PAINTER_SEED_PAIRING,
+        seed_schedule=_PAINTER_SEED_SCHEDULE,
         virus=PATHOGEN_VIRUS,
         strain_tag=PATHOGEN_STRAIN_TAG,
         mutation_model=cfg("genetic_painter.mutation_model", "rate_limit"),
@@ -1046,16 +1128,31 @@ if cfg("nextstrain.enabled", False):
 # instead -- available only for a platform that states one, and a weaker
 # benchmark because the truth then comes from the thing being scored.
 _VARIANT_SOURCE = str(cfg("benchmark.variant_source", "schedule") or "schedule").lower()
-if _VARIANT_SOURCE not in ("schedule", "simulation"):
+if _VARIANT_SOURCE not in ("schedule", "simulation", "seed"):
     raise WorkflowError(
         f"benchmark.variant_source is {_VARIANT_SOURCE!r}; expected 'schedule' "
-        f"(the default) or 'simulation'.")
+        f"(the default), 'seed', or 'simulation'.")
 if _VARIANT_SOURCE == "simulation" and not ABM_CHAINS:
     raise WorkflowError(
         f"benchmark.variant_source is 'simulation' but abm.type "
-        f"'{ABM_PLATFORM}' writes no chain labels. Use 'schedule', or a "
+        f"'{ABM_PLATFORM}' writes no chain labels. Use 'schedule', 'seed', or a "
         f"platform whose output states which chain each infection descends "
         f"from (see docs/abm_platforms.md).")
+
+if _PAINTER_SEED_PAIRING == "bipartite" and _VARIANT_SOURCE == "schedule":
+    _raw_vs = str(cfg("benchmark.variant_schedule", "") or "").strip()
+    if _GENERATED_VARIANT_SCHEDULE or (
+        _PAINTER_SEED_SCHEDULE
+        and _raw_vs
+        and os.path.normpath(_PAINTER_SEED_SCHEDULE) == os.path.normpath(_raw_vs)
+    ):
+        print(
+            "note: both genetic_painter.seed_pairing='bipartite' and "
+            "benchmark.variant_source='schedule' are active against the same schedule. "
+            "Set benchmark.variant_source='seed' to derive benchmark labels directly "
+            "from the paired founder sequences without running a second bipartite match.",
+            file=sys.stderr,
+        )
 
 
 def _variant_label_input(wildcards):
@@ -1063,6 +1160,13 @@ def _variant_label_input(wildcards):
     if _VARIANT_SOURCE == "simulation":
         # An output of rule ingest_abm, so Snakemake schedules the ingest first.
         return {"labels": ABM_CHAINS}
+    if _VARIANT_SOURCE == "seed":
+        ins = {
+            "seed_assignments": SEED_ASSIGNMENTS,
+            "painted_meta": PAINTED_META,
+        }
+        ins.update(_seed_manifest_input(wildcards))
+        return ins
     # benchmark.variant_schedule: the prep-seeds sublineage schedule by
     # default, or an overlay. ascertainment.schedule_input is the older key
     # and is still honoured when the new one is absent.
@@ -1071,8 +1175,15 @@ def _variant_label_input(wildcards):
 
 
 def _variant_label_arg(wildcards, input):
-    return (f"--sim-labels {input.labels}" if _VARIANT_SOURCE == "simulation"
-            else f"--schedule {input.schedule}")
+    if _VARIANT_SOURCE == "simulation":
+        return f"--sim-labels {input.labels}"
+    if _VARIANT_SOURCE == "seed":
+        man_arg = f" --seed-manifest {input.seed_manifest}" if "seed_manifest" in input.keys() else ""
+        return (
+            f"--seed-assignments {input.seed_assignments} "
+            f"--painted-metadata {input.painted_meta}{man_arg}"
+        )
+    return f"--schedule {input.schedule}"
 
 
 if ALLEVENTS:

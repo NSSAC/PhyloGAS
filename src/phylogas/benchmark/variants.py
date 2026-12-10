@@ -1,23 +1,24 @@
 """Assign benchmark variant labels to transmission components.
 
 Moved from TwinSampler (``label_components.py``) because this produces
-*ground truth for benchmarking*, not an ascertainment artefact: the labels are
-matched against a real-world importation schedule so that prevalence
-estimation has something to be scored against.
+*ground truth for benchmarking*, not an ascertainment artefact.
 
-The split point is clean. TwinSampler still finds connected components and
-emits ``component_id`` -- that is a property of the transmission graph it
-builds. PhyloGAS consumes those component ids and decides which variant each
-one represents.
+TwinSampler finds connected components and emits ``component_id``. PhyloGAS
+consumes those component ids and assigns ``variant_benchmark`` via one of
+three sources (``benchmark.variant_source``):
 
-Note that this label is deliberately independent of the genomes the painter
-assigns. ``variant_benchmark`` is an epidemiological assignment derived from
-the importation schedule; a sequence's actual lineage derives from whichever
-seed founded its chain. Where both exist their disagreement is itself
-measurable.
-
-The two matchers below are ported verbatim from TwinSampler so that results
-remain comparable; only the surrounding plumbing is new.
+  * ``seed``        Derive each component's label directly from the founder
+                    genome (``real_strain`` / ``seed_variant``) that painted
+                    its root index case in ``genetic_painter``. Combined with
+                    ``genetic_painter.seed_pairing: bipartite``, this pairs
+                    founder genomes to ABM chains by ``(tick, size)`` *once*
+                    at painting time and guarantees 100% concordance between
+                    each chain's nucleotide backbone and ``variant_benchmark``.
+  * ``schedule``    Match simulated components against an importation schedule
+                    post-hoc (bipartite or temporal), independent of painted
+                    genomes (useful for counterfactual variant overlays).
+  * ``simulation``  Read the simulation's own chain attribution sidecar
+                    (e.g. ESCAPE's ``root_source``: ``spill`` | ``conf``).
 """
 
 from __future__ import annotations
@@ -258,6 +259,190 @@ def assign_from_simulation(
     counts = out[column].value_counts()
     print(f"  assigned {len(mapping):,} of {len(summary):,} components; "
           f"event counts:")
+    for v, n in counts.head(12).items():
+        print(f"    {str(v):22s} {n:>10,}")
+    return out
+
+
+def _open_text_auto(path: str | Path):
+    import gzip
+    import lzma
+
+    p = str(path)
+    if p.endswith(".xz"):
+        return lzma.open(p, "rt", encoding="utf-8")
+    if p.endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8")
+    return open(p, "r", encoding="utf-8")
+
+
+def _load_manifest_sublineages(seed_manifest: str | Path | pd.DataFrame | None) -> dict[str, str]:
+    """Map ``strain -> sublineage/variant`` (and ``donor_strain -> sublineage``) from a seed manifest."""
+    if seed_manifest is None:
+        return {}
+    if isinstance(seed_manifest, pd.DataFrame):
+        man = seed_manifest
+    else:
+        p = Path(seed_manifest)
+        if not p.is_file():
+            return {}
+        man = pd.read_csv(p)
+    if "strain" not in man.columns:
+        return {}
+    vcol = next((c for c in ("sublineage", "variant", "lineage", "pango", "clade") if c in man.columns), None)
+    if vcol is None:
+        return {}
+    out: dict[str, str] = {}
+    for st_val, var_val in zip(man["strain"].astype(str), man[vcol]):
+        st_s = st_val.strip()
+        var_s = "" if pd.isna(var_val) else str(var_val).strip()
+        if st_s and var_s:
+            out[st_s] = var_s
+    if "donor_strain" in man.columns:
+        for d_val, var_val in zip(man["donor_strain"].astype(str), man[vcol]):
+            d_s = d_val.strip()
+            var_s = "" if pd.isna(var_val) else str(var_val).strip()
+            if d_s and var_s and d_s not in out:
+                out[d_s] = var_s
+    return out
+
+
+def _resolve_seed_label(real_strain: str, seed_variant: str, manifest_map: dict[str, str]) -> str:
+    if seed_variant:
+        return seed_variant
+    rs = real_strain.strip()
+    if not rs:
+        return ""
+    if rs in manifest_map:
+        return manifest_map[rs]
+    base_rs = rs.split("__intro", 1)[0].split("__seed", 1)[0].split("__dup", 1)[0]
+    if base_rs in manifest_map:
+        return manifest_map[base_rs]
+    return base_rs or rs
+
+
+def assign_from_seeds(
+    events: pd.DataFrame,
+    seed_assignments: str | Path | pd.DataFrame | None = None,
+    painted_metadata: str | Path | None = None,
+    seed_manifest: str | Path | pd.DataFrame | None = None,
+    column: str = VARIANT_COLUMN,
+) -> pd.DataFrame:
+    """Label transmission components directly from the founder seed sequences
+    that painted their root index cases (``benchmark.variant_source: seed``).
+
+    Reads ``<output_prefix>.seed_assignments.csv`` (written by ``genetic_painter``)
+    when present, and falls back to streaming ``painted.metadata.tsv[.xz]``
+    joined against ``*_seed_manifest.csv`` for runs painted before
+    ``.seed_assignments.csv`` existed.
+    """
+    import csv
+
+    summary = summarize_components(events)
+    if "alias_pid" not in events.columns:
+        sys.exit(
+            "  Error: no 'alias_pid' column in the events file; it is required "
+            "to join painted founder seed assignments to transmission components."
+        )
+
+    manifest_map = _load_manifest_sublineages(seed_manifest)
+    alias_to_label: dict[str, str] = {}
+
+    if seed_assignments is not None:
+        if isinstance(seed_assignments, pd.DataFrame):
+            sa_df = seed_assignments
+        else:
+            sa_path = Path(seed_assignments)
+            sa_df = pd.read_csv(sa_path, dtype={"alias_pid": str}) if sa_path.is_file() else None
+        if sa_df is not None and not sa_df.empty and "alias_pid" in sa_df.columns:
+            for row in sa_df.itertuples(index=False):
+                al = str(getattr(row, "alias_pid", "") or "").strip()
+                if not al or al.lower() in ("nan", "none"):
+                    continue
+                raw_rs = getattr(row, "real_strain", "")
+                rs_str = "" if pd.isna(raw_rs) else str(raw_rs).strip()
+                raw_sv = getattr(row, "seed_variant", "")
+                sv_str = "" if pd.isna(raw_sv) else str(raw_sv).strip()
+                lbl = _resolve_seed_label(rs_str, sv_str, manifest_map)
+                if lbl:
+                    alias_to_label[al] = lbl
+
+    if not alias_to_label and painted_metadata is not None and Path(painted_metadata).is_file():
+        with _open_text_auto(painted_metadata) as fh:
+            first = fh.readline().rstrip("\r\n")
+            if first:
+                dl = "\t" if first.count("\t") >= first.count(",") else ","
+                cols = [c.strip() for c in next(csv.reader([first], delimiter=dl))]
+                c_idx = {c: i for i, c in enumerate(cols)}
+                i_al = c_idx.get("alias_pid")
+                i_rs = c_idx.get("real_strain")
+                i_sv = c_idx.get("seed_variant")
+                if i_al is not None and (i_rs is not None or i_sv is not None):
+                    req_max = max(x for x in (i_al, i_rs, i_sv) if x is not None)
+                    for row in csv.reader(fh, delimiter=dl):
+                        if len(row) <= req_max:
+                            continue
+                        al = row[i_al].strip()
+                        rs_str = row[i_rs].strip() if i_rs is not None else ""
+                        sv_str = row[i_sv].strip() if i_sv is not None else ""
+                        if not al or (not rs_str and not sv_str):
+                            continue
+                        if rs_str.lower() in ("nan", "none", "na", "null"):
+                            rs_str = ""
+                        if sv_str.lower() in ("nan", "none", "na", "null"):
+                            sv_str = ""
+                        if not rs_str and not sv_str:
+                            continue
+                        lbl = _resolve_seed_label(rs_str, sv_str, manifest_map)
+                        if lbl:
+                            alias_to_label[al] = lbl
+
+    if not alias_to_label:
+        sys.exit(
+            "  Error: could not recover any founder seed assignments from "
+            "--seed-assignments or --painted-metadata.\n"
+            "         Run `phylogas paint` first (or use benchmark.variant_source: schedule)."
+        )
+
+    keyed = pd.DataFrame(
+        list(alias_to_label.items()),
+        columns=["alias_pid", "_seed_label"],
+    )
+    paired = (
+        events[["component_id", "alias_pid"]]
+        .astype({"alias_pid": str})
+        .merge(keyed, on="alias_pid", how="inner")
+    )
+    if paired.empty:
+        sys.exit(
+            "  Error: no event's alias_pid matched a painted root seed assignment. "
+            "Check that paint_network and simulate_linelist ran on the same ABM log."
+        )
+
+    votes = (
+        paired.groupby(["component_id", "_seed_label"])
+        .size()
+        .reset_index(name="n")
+        .sort_values(["component_id", "n"], ascending=[True, False])
+    )
+    winners = votes.drop_duplicates("component_id")
+    mapping = dict(zip(winners["component_id"], winners["_seed_label"].astype(str)))
+
+    split = votes.groupby("component_id").size()
+    mixed = int((split > 1).sum())
+    if mixed:
+        print(
+            f"  NOTE: {mixed:,} of {len(mapping):,} components contained multiple "
+            f"seeded roots with different labels; each takes its majority."
+        )
+
+    out = events.copy()
+    out[column] = out["component_id"].map(mapping).fillna(UNLABELLED)
+    counts = out[column].value_counts()
+    print(
+        f"  assigned {len(mapping):,} of {len(summary):,} components from painted "
+        f"founder seeds ({len(alias_to_label):,} root seed(s)); event counts:"
+    )
     for v, n in counts.head(12).items():
         print(f"    {str(v):22s} {n:>10,}")
     return out

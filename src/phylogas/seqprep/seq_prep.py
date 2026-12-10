@@ -663,6 +663,8 @@ def run_seed_mode(args):
             "strain": used,
             "cluster_id": rows["cluster_id"].values,
             "sublineage": rows["sublineage"].values,
+            "sample_count": (rows["sample_count"].fillna(1).astype(int).values
+                             if "sample_count" in rows.columns else 1),
             # The donor cluster when this importation's own sequence could not
             # be retrieved; empty otherwise.
             "surrogate_of": [surrogate_of.get(c, "") for c in rows["cluster_id"]],

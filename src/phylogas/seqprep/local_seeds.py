@@ -167,6 +167,113 @@ def _read_chain_root_sources(chains_csv: str | Path | None) -> dict[str, str]:
     return out
 
 
+def _load_donor_lineages(donor_lineages: Mapping[str, str] | str | Path | None) -> dict[str, str]:
+    """Load optional ``donor_strain -> lineage/variant`` mapping from a dict or CSV/TSV."""
+    if not donor_lineages:
+        return {}
+    if isinstance(donor_lineages, Mapping):
+        return {str(k).strip(): str(v).strip() for k, v in donor_lineages.items() if str(k).strip() and str(v).strip()}
+    p = Path(donor_lineages)
+    if not p.is_file():
+        raise FileNotFoundError(f"Donor lineage mapping file not found: {p}")
+    out: dict[str, str] = {}
+    with _open_text_auto(p, "rt") as fh:
+        first = fh.readline()
+        if not first:
+            return out
+        dl = "\t" if first.count("\t") > first.count(",") else ","
+        cols = [c.strip() for c in next(csv.reader([first], delimiter=dl))]
+        c_idx = {c.lower(): i for i, c in enumerate(cols)}
+        i_id = next((c_idx[k] for k in ("strain", "id", "seq_id", "donor_strain", "name") if k in c_idx), 0)
+        i_var = next(
+            (c_idx[k] for k in ("sublineage", "variant", "lineage", "pango", "pangolineage", "clade", "genoflu") if k in c_idx),
+            1 if len(cols) > 1 else None,
+        )
+        if i_var is None:
+            return out
+        for row in csv.reader(fh, delimiter=dl):
+            if len(row) > max(i_id, i_var):
+                sid = row[i_id].strip()
+                var = row[i_var].strip()
+                if sid and var:
+                    out[sid] = var
+    return out
+
+
+def _minmax_norm(vals) -> "list[float]":
+    if not vals:
+        return []
+    lo = float(min(vals))
+    hi = float(max(vals))
+    span = hi - lo
+    if span <= 0.0:
+        return [0.0 for _ in vals]
+    return [(float(v) - lo) / span for v in vals]
+
+
+def _bipartite_match_schedule_slots(
+    intros: list[dict[str, object]],
+    schedule_csv: str | Path,
+    time_weight: float = 0.7,
+    max_time_penalty_days: float = 90.0,
+) -> list[tuple[str, int]]:
+    """Match ABM root introductions ``(tick, chain_size)`` against an unrolled
+    ``tick,date,variant,clusters,sample_count`` schedule via bipartite assignment.
+
+    Returns ``[(matched_variant, matched_sample_count), ...]`` aligned 1-to-1
+    with ``intros``. When ``len(intros) > len(slots)``, surplus introductions
+    fall back to their lowest-cost schedule slot rather than being dropped.
+    """
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    slots: list[tuple[int, str, float]] = []
+    with _open_text_auto(schedule_csv, "rt") as fh:
+        reader = csv.DictReader(fh)
+        req = {"tick", "variant", "clusters", "sample_count"}
+        if not reader.fieldnames or not req.issubset({c.strip() for c in reader.fieldnames}):
+            raise ValueError(
+                f"Schedule {schedule_csv} must have columns tick, variant, clusters, sample_count; "
+                f"found {reader.fieldnames}"
+            )
+        for row in reader:
+            n_c = int(float(row["clusters"] or 0))
+            if n_c <= 0:
+                continue
+            t_slot = int(float(row["tick"]))
+            v_slot = str(row["variant"]).strip()
+            sc_avg = float(row["sample_count"] or 0) / n_c
+            for _ in range(n_c):
+                slots.append((t_slot, v_slot, sc_avg))
+
+    if not slots or not intros:
+        return [("", 1) for _ in intros]
+
+    sim_ticks = np.array([float(x["tick"]) for x in intros], dtype=float)[:, np.newaxis]
+    sim_sizes = np.array(_minmax_norm([int(x.get("chain_size", 1) or 1) for x in intros]), dtype=float)[:, np.newaxis]
+
+    slot_ticks = np.array([float(s[0]) for s in slots], dtype=float)[np.newaxis, :]
+    slot_sizes = np.array(_minmax_norm([s[2] for s in slots]), dtype=float)[np.newaxis, :]
+
+    time_diffs = np.abs(sim_ticks - slot_ticks)
+    size_costs = np.abs(sim_sizes - slot_sizes)
+    cost = (time_weight * (time_diffs / float(max_time_penalty_days))) + ((1.0 - time_weight) * size_costs)
+    cost = np.where(time_diffs > max_time_penalty_days, cost + 1000.0, cost)
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    assigned: dict[int, tuple[str, int]] = {}
+    for r_i, c_j in zip(row_ind.tolist(), col_ind.tolist()):
+        assigned[r_i] = (slots[c_j][1], max(1, int(round(slots[c_j][2]))))
+
+    # Fallback if more ABM introductions occurred than scheduled slots
+    for r_i in range(len(intros)):
+        if r_i not in assigned:
+            best_j = int(np.argmin(cost[r_i]))
+            assigned[r_i] = (slots[best_j][1], max(1, int(round(slots[best_j][2]))))
+
+    return [assigned[i] for i in range(len(intros))]
+
+
 def read_abm_root_introductions(
     graph_csv: str | Path,
     painted_prefix: str = "E2",
@@ -174,7 +281,8 @@ def read_abm_root_introductions(
     num_ticks: int | None = None,
     chains_csv: str | Path | None = None,
 ) -> list[dict[str, object]]:
-    """Extract ABM root introductions (``contact_pid == -1``) in stable tick order.
+    """Extract ABM root introductions (``contact_pid == -1``) in stable tick order,
+    along with each root chain's realized descendant ``chain_size``.
 
     Mirrors ``genetic_painter.py``'s exact filter and stable tick sort so
     positional seed record ``i`` lands on introduction ``i``.
@@ -183,14 +291,9 @@ def read_abm_root_introductions(
     if not p.exists():
         raise FileNotFoundError(f"ABM transmission log not found: {p}")
 
-    # Note: genetic_painter.py filters contact_pid == -1 BEFORE applying start_tick/num_ticks
-    # on transitions_to_paint_df! Wait -- double-check genetic_painter.py lines 1020-1085:
-    # `seed_df = transitions_to_paint[transitions_to_paint["contact_pid"] == -1].sort_values("tick", kind="stable")`
-    # has NO start_tick filter applied before positional seed assignment!
-    # Matching that unfiltered tick-ordered list ensures 1:1 positional alignment with genetic_painter.py!
     alias_to_source = _read_chain_root_sources(chains_csv)
-    intros: list[tuple[int, int, str, str, str]] = []
-    # (tick, order_idx, pid_str, alias_pid, root_source)
+    exposures: list[tuple[int, int, str, str]] = []
+    # (tick, order_idx, pid_str, contact_str)
 
     with _open_text_auto(p, "rt") as fh:
         first = fh.readline()
@@ -218,23 +321,58 @@ def read_abm_root_introductions(
             ex = row[i_exit].strip()
             if painted_prefix and not ex.startswith(painted_prefix):
                 continue
-            con = row[i_con].strip()
-            if con not in ("-1", "-1.0", ""):
-                continue
             try:
                 t_val = int(float(row[i_tick].strip()))
+                pid_clean = str(int(float(row[i_pid].strip())))
             except ValueError:
                 continue
-            pid_clean = str(int(float(row[i_pid].strip())))
-            al = f"{pid_clean}.{t_val}"
-            rsrc = alias_to_source.get(al, "")
-            intros.append((t_val, order_i, pid_clean, al, rsrc))
+            con_raw = row[i_con].strip()
+            if con_raw in ("-1", "-1.0", ""):
+                con_clean = "-1"
+            else:
+                try:
+                    con_clean = str(int(float(con_raw)))
+                except ValueError:
+                    con_clean = "-1"
+            exposures.append((t_val, order_i, pid_clean, con_clean))
             order_i += 1
 
-    intros.sort(key=lambda item: (item[0], item[1]))
-    _ = (start_tick, num_ticks)  # retained in signature for diagnostics/future windowing
+    exposures.sort(key=lambda item: (item[0], item[1]))
+
+    end_tick: int | None = None
+    if num_ticks is not None and exposures:
+        min_t = min(t for t, _, _, _ in exposures if t >= start_tick) if any(t >= start_tick for t, _, _, _ in exposures) else exposures[0][0]
+        eff_start = max(min_t, int(start_tick))
+        end_tick = eff_start + int(num_ticks) - 1
+
+    active_root: dict[str, str] = {}
+    chain_sizes: Counter[str] = Counter()
+    intros: list[tuple[int, int, str, str, str]] = []
+
+    for t_val, ord_i, pid_s, con_s in exposures:
+        in_window = (t_val >= int(start_tick)) and (end_tick is None or t_val <= end_tick)
+        if con_s == "-1":
+            al = f"{pid_s}.{t_val}"
+            rsrc = alias_to_source.get(al, "")
+            intros.append((t_val, ord_i, pid_s, al, rsrc))
+            active_root[pid_s] = al
+            if in_window or chain_sizes[al] == 0:
+                chain_sizes[al] = max(1, chain_sizes[al] + (1 if in_window else 0))
+        else:
+            r_al = active_root.get(con_s)
+            if r_al is not None:
+                active_root[pid_s] = r_al
+                if in_window:
+                    chain_sizes[r_al] += 1
+
     return [
-        {"tick": t, "pid": pid_s, "alias_pid": al, "root_source": rs}
+        {
+            "tick": t,
+            "pid": pid_s,
+            "alias_pid": al,
+            "root_source": rs,
+            "chain_size": int(chain_sizes.get(al, 1) or 1),
+        }
         for t, _, pid_s, al, rs in intros
     ]
 
@@ -246,6 +384,15 @@ def _write_fasta(path: Path, records: list[tuple[str, str]]) -> None:
             fh.write(f">{rid}\n")
             for k in range(0, len(seq), 80):
                 fh.write(seq[k : k + 80] + "\n")
+
+
+def _default_manifest_path(out_fasta: Path) -> Path | None:
+    """Derive ``*_seed_manifest.csv`` beside ``*_seed_sequences.fasta[.gz/.xz]``."""
+    import re
+
+    stem = re.sub(r"\.(gz|xz)$", "", str(out_fasta))
+    cand = stem.replace("_seed_sequences.fasta", "_seed_manifest.csv")
+    return Path(cand) if cand != stem else None
 
 
 def prepare_local_seeds(
@@ -263,6 +410,10 @@ def prepare_local_seeds(
     require_aligned_length: bool = True,
     start_date: str | None = None,
     start_tick: int = 0,
+    num_ticks: int | None = None,
+    input_schedule: str | Path | None = None,
+    donor_lineages: Mapping[str, str] | str | Path | None = None,
+    out_manifest: str | Path | bool | None = None,
     out_schedule: str | Path | None = None,
     out_qc_report: str | Path | None = None,
     default_variant: str = "local_seed",
@@ -287,6 +438,7 @@ def prepare_local_seeds(
         if ref_recs:
             ref_len = len(ref_recs[0][1])
 
+    lineage_map = _load_donor_lineages(donor_lineages)
     pools: dict[str, list[tuple[str, str]]] = {}
     all_qc_rows: list[dict[str, str]] = []
 
@@ -327,6 +479,14 @@ def prepare_local_seeds(
         )
         pools["__default__"] = kept_default
         all_qc_rows.extend(qrows_default)
+        # Partition default pool by donor_lineages too so schedule-matched variants
+        # draw sequences carrying that actual lineage!
+        if lineage_map:
+            for did, dseq in kept_default:
+                base_id = did.split("__dup", 1)[0]
+                lin = lineage_map.get(did) or lineage_map.get(base_id)
+                if lin and lin not in (source_fasta_by_root_source or {}):
+                    pools.setdefault(lin, []).append((did, dseq))
     elif "__default__" not in pools:
         # Combined fallback pool across all named root_source FASTAs
         combined: list[tuple[str, str]] = []
@@ -352,17 +512,30 @@ def prepare_local_seeds(
             graph_csv,
             painted_prefix=painted_prefix,
             start_tick=start_tick,
+            num_ticks=num_ticks,
             chains_csv=auto_chains,
         )
+
+    schedule_matches: list[tuple[str, int]] | None = None
+    if input_schedule and intros:
+        schedule_matches = _bipartite_match_schedule_slots(intros, input_schedule)
 
     rng = random.Random(seed)
     pool_counters: Counter[str] = Counter()
     emitted: list[tuple[str, str]] = []
     schedule_counts: Counter[tuple[int, str]] = Counter()
+    schedule_samples: Counter[tuple[int, str]] = Counter()
+    manifest_rows: list[dict[str, object]] = []
+    base_dt = _dt.date.fromisoformat(str(start_date)[:10]) if start_date else _dt.date(2021, 1, 1)
 
     if intros:
         for idx_i, intro in enumerate(intros, start=1):
-            rsrc = str(intro.get("root_source") or "").strip()
+            matched_var, matched_sc = (
+                schedule_matches[idx_i - 1]
+                if schedule_matches is not None
+                else ("", int(intro.get("chain_size", 1) or 1))
+            )
+            rsrc = matched_var or str(intro.get("root_source") or "").strip()
             pool_key = rsrc if (rsrc and rsrc in pools) else "__default__"
             pool_list = pools[pool_key]
             if sampling_norm == "random":
@@ -374,8 +547,33 @@ def prepare_local_seeds(
             t_val = int(intro["tick"])
             rec_id = f"{donor_id}__intro{idx_i}_t{t_val}"
             emitted.append((rec_id, donor_seq))
-            var_label = rsrc or (donor_id if len(pool_list) <= 32 else default_variant)
+
+            base_donor = donor_id.split("__dup", 1)[0]
+            donor_lin = lineage_map.get(donor_id) or lineage_map.get(base_donor) or ""
+            var_label = (
+                matched_var
+                or donor_lin
+                or rsrc
+                or (base_donor if len(pool_list) <= 32 else default_variant)
+            )
+            c_size = int(matched_sc if schedule_matches is not None else (intro.get("chain_size", 1) or 1))
             schedule_counts[(t_val, var_label)] += 1
+            schedule_samples[(t_val, var_label)] += max(1, c_size)
+            d_iso = (base_dt + _dt.timedelta(days=(t_val - int(start_tick)))).isoformat()
+            manifest_rows.append(
+                {
+                    "order": idx_i - 1,
+                    "strain": rec_id,
+                    "donor_strain": base_donor,
+                    "alias_pid": str(intro["alias_pid"]),
+                    "cluster_id": f"local_{idx_i}",
+                    "sublineage": var_label,
+                    "sample_count": max(1, c_size),
+                    "surrogate_of": "",
+                    "intro_date": d_iso,
+                    "tick": t_val,
+                }
+            )
     else:
         base_pool = pools["__default__"]
         target_n = int(num_seeds) if (num_seeds is not None and int(num_seeds) > 0) else len(base_pool)
@@ -386,19 +584,60 @@ def prepare_local_seeds(
                 donor_id, donor_seq = base_pool[idx_i % len(base_pool)]
             rec_id = donor_id if target_n <= len(base_pool) else f"{donor_id}__seed{idx_i + 1}"
             emitted.append((rec_id, donor_seq))
+            base_donor = donor_id.split("__dup", 1)[0]
+            donor_lin = lineage_map.get(donor_id) or lineage_map.get(base_donor) or ""
+            var_label = donor_lin or (base_donor if len(base_pool) <= 32 else default_variant)
+            manifest_rows.append(
+                {
+                    "order": idx_i,
+                    "strain": rec_id,
+                    "donor_strain": base_donor,
+                    "alias_pid": "",
+                    "cluster_id": f"local_{idx_i + 1}",
+                    "sublineage": var_label,
+                    "sample_count": 1,
+                    "surrogate_of": "",
+                    "intro_date": base_dt.isoformat(),
+                    "tick": int(start_tick),
+                }
+            )
 
     _write_fasta(out_path, emitted)
+
+    manifest_path: Path | None = None
+    if out_manifest is not False:
+        if isinstance(out_manifest, (str, Path)) and str(out_manifest).strip():
+            manifest_path = Path(out_manifest)
+        elif out_manifest is None or out_manifest is True:
+            manifest_path = _default_manifest_path(out_path)
+    if manifest_path is not None and manifest_rows:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        fieldnames = [
+            "order",
+            "strain",
+            "donor_strain",
+            "alias_pid",
+            "cluster_id",
+            "sublineage",
+            "sample_count",
+            "surrogate_of",
+            "intro_date",
+            "tick",
+        ]
+        with open(manifest_path, "w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(manifest_rows)
 
     if out_schedule and schedule_counts:
         sched_path = Path(out_schedule)
         sched_path.parent.mkdir(parents=True, exist_ok=True)
-        base_dt = _dt.date.fromisoformat(str(start_date)[:10]) if start_date else _dt.date(2021, 1, 1)
         with open(sched_path, "w", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["tick", "date", "variant", "clusters", "sample_count"])
             for (t_val, v_lbl), cnt in sorted(schedule_counts.items()):
                 d_iso = (base_dt + _dt.timedelta(days=(t_val - int(start_tick)))).isoformat()
-                w.writerow([t_val, d_iso, v_lbl, cnt, cnt])
+                w.writerow([t_val, d_iso, v_lbl, cnt, schedule_samples[(t_val, v_lbl)]])
 
     summary = {
         "mode": "local_fasta",
@@ -410,7 +649,9 @@ def prepare_local_seeds(
         or len(pools["__default__"]),
         "n_abm_introductions": len(intros),
         "n_emitted_seeds": len(emitted),
+        "schedule_paired": bool(schedule_matches is not None),
         "out_fasta": str(out_path),
+        "out_manifest": str(manifest_path) if (manifest_path and manifest_rows) else None,
         "out_schedule": str(out_schedule) if (out_schedule and schedule_counts) else None,
     }
     print(

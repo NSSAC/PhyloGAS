@@ -824,3 +824,295 @@ class TestPathogenMetadataAndMultiFileRecipes:
         conf_recs = local_seeds.read_fasta_records(outdir / "toy_human_mammal_conf_donors.fasta")
         assert spill_recs == [("A/Cattle/TX/1/2024", "GTGTACGTAA")]
         assert conf_recs == [("A/Human/TX/37/2024", "GCGTACGTAC")]
+
+
+class TestBipartiteSeedPairingAndSeedVariantSource:
+    """Tests for bipartite seed-to-chain pairing (`genetic_painter.seed_pairing`),
+    `benchmark.variant_source: "seed"`, conditional generated schedule ownership,
+    and `abm_tick_zero` pass-through in `prep-seeds`.
+    """
+
+    def test_bipartite_seed_pairing_and_assign_from_seeds_concordance(self, tmp_path: Path):
+        import pandas as pd
+        from phylogas import cli
+        from phylogas.benchmark.variants import assign_from_seeds
+        from phylogas.seqprep import local_seeds
+
+        # 1. Build an ABM log where tick 10 has a giant 12-person chain (root 200.10)
+        #    and tick 11 has a 1-person dead-end singleton (root 100.11).
+        rows = ["tick,pid,exit_state,contact_pid", "10,200,E2_a,-1", "11,100,E2_a,-1"]
+        prev_pid = 200
+        for step in range(1, 12):
+            nxt_pid = 200 + step
+            rows.append(f"{10 + step},{nxt_pid},E2_a,{prev_pid}")
+            prev_pid = nxt_pid
+        graph_csv = tmp_path / "abm_log.csv"
+        graph_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # 2. Seed FASTA + manifest: deliberately place the tiny singleton cluster
+        #    (AY.119, sample_count=1, A-backbone) on tick 10 and the giant empirical
+        #    cluster (AY.44, sample_count=500, C-backbone) on tick 11.
+        #    Under day/positional pairing, giant chain 200.10 gets AY.119;
+        #    under bipartite pairing, giant chain 200.10 gets AY.44!
+        seq_tiny = "A" * 40
+        seq_giant = "C" * 40
+        msa_fasta = tmp_path / "train_msa.fasta"
+        msa_fasta.write_text(
+            f">s1\n{seq_tiny}\n>s2\n{seq_giant}\n", encoding="utf-8"
+        )
+        ref_fasta = tmp_path / "ref.fasta"
+        ref_fasta.write_text(f">REF\n{seq_tiny}\n", encoding="utf-8")
+
+        seed_fasta = tmp_path / "Test_seed_sequences.fasta"
+        seed_fasta.write_text(
+            f">VA_tiny_seed\n{seq_tiny}\n>VA_giant_seed\n{seq_giant}\n",
+            encoding="utf-8",
+        )
+        seed_manifest = tmp_path / "Test_seed_manifest.csv"
+        pd.DataFrame(
+            [
+                {
+                    "order": 0,
+                    "strain": "VA_tiny_seed",
+                    "cluster_id": "c_tiny",
+                    "sublineage": "AY.119",
+                    "sample_count": 1,
+                    "surrogate_of": "",
+                    "intro_date": "2021-01-11",
+                    "tick": 10,
+                },
+                {
+                    "order": 1,
+                    "strain": "VA_giant_seed",
+                    "cluster_id": "c_giant",
+                    "sublineage": "AY.44",
+                    "sample_count": 500,
+                    "surrogate_of": "",
+                    "intro_date": "2021-01-12",
+                    "tick": 11,
+                },
+            ]
+        ).to_csv(seed_manifest, index=False)
+
+        cfg_yaml = tmp_path / "cfg_bip.yaml"
+        out_prefix = tmp_path / "painted" / "run"
+        cfg_yaml.write_text(
+            "\n".join(
+                [
+                    "project_name: 'bip_test'",
+                    f"data_dir: '{tmp_path}'",
+                    f"results_dir: '{tmp_path / 'results'}'",
+                    "random_seed: 42",
+                    "abm:",
+                    "  type: 'epihiper'",
+                    "  tick_zero: '2021-01-01'",
+                    "population:",
+                    "  state: 'va'",
+                    "  state_name: 'Virginia'",
+                    "epihiper:",
+                    f"  output_csv: '{graph_csv}'",
+                    "genetic_painter:",
+                    f"  align_fasta: '{msa_fasta}'",
+                    f"  entropy_thresholds: '{tmp_path / 'mm' / 'thresh.txt'}'",
+                    f"  probability_matrix: '{tmp_path / 'mm' / 'prob.npy'}'",
+                    f"  seed_fasta: '{seed_fasta}'",
+                    "  seed_pairing: 'bipartite'",
+                    f"  reference_fasta: '{ref_fasta}'",
+                    f"  output_prefix: '{out_prefix}'",
+                    "  compression: 'None'",
+                    "  start_tick: 10",
+                    "  num_ticks: 25",
+                    "  start_date: '2021-01-11'",
+                    "  painted_prefix: 'E2'",
+                    "  mutation_rate_per_cycle: 1.0e-12",
+                    "  location:",
+                    "    country: 'USA'",
+                    "    region: 'North America'",
+                    "    division: 'Virginia'",
+                    "    divisionAbbr: 'VA'",
+                    "benchmark:",
+                    "  variant_source: 'seed'",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        assert cli.main(["train", "--config", str(cfg_yaml)]) == 0
+        assert cli.main(["paint", "--config", str(cfg_yaml)]) == 0
+
+        sa_path = Path(f"{out_prefix}.seed_assignments.csv")
+        assert sa_path.is_file()
+        sa_df = pd.read_csv(sa_path, dtype={"alias_pid": str}).set_index("alias_pid")
+        assert sa_df.loc["200.10", "real_strain"] == "VA_giant_seed"
+        assert sa_df.loc["200.10", "seed_variant"] == "AY.44"
+        assert int(sa_df.loc["200.10", "chain_size"]) == 12
+        assert sa_df.loc["100.11", "real_strain"] == "VA_tiny_seed"
+        assert sa_df.loc["100.11", "seed_variant"] == "AY.119"
+        assert int(sa_df.loc["100.11", "chain_size"]) == 1
+
+        # With mutation_rate_per_cycle == 0.0, every painted genome in chain 200.10
+        # must carry the exact C-backbone of VA_giant_seed (AY.44)
+        painted_recs = dict(local_seeds.read_fasta_records(f"{out_prefix}.sequences.fasta"))
+        assert painted_recs["USA/VA-EHip-200.10/2021"] == seq_giant
+        assert painted_recs["USA/VA-EHip-211.21/2021"] == seq_giant
+        assert painted_recs["USA/VA-EHip-100.11/2021"] == seq_tiny
+
+        # 3. Verify `assign_from_seeds` (via both .seed_assignments.csv and
+        #    metadata.tsv + manifest fallback) propagates AY.44 to all 12 members
+        #    of component 1 and AY.119 to component 2
+        allevents = pd.DataFrame(
+            [
+                {"component_id": 1, "pid": 200 + k, "exposure_tick": 10 + k, "alias_pid": f"{200 + k}.{10 + k}"}
+                for k in range(12)
+            ]
+            + [{"component_id": 2, "pid": 100, "exposure_tick": 11, "alias_pid": "100.11"}]
+        )
+        labelled_sa = assign_from_seeds(allevents, seed_assignments=sa_path)
+        assert set(labelled_sa.loc[labelled_sa["component_id"] == 1, "variant_benchmark"]) == {"AY.44"}
+        assert set(labelled_sa.loc[labelled_sa["component_id"] == 2, "variant_benchmark"]) == {"AY.119"}
+
+        labelled_meta = assign_from_seeds(
+            allevents,
+            seed_assignments=None,
+            painted_metadata=Path(f"{out_prefix}.metadata.tsv"),
+            seed_manifest=seed_manifest,
+        )
+        assert labelled_meta["variant_benchmark"].tolist() == labelled_sa["variant_benchmark"].tolist()
+
+    def test_local_seeds_schedule_driven_bipartite_pairing(self, tmp_path: Path):
+        import pandas as pd
+        from phylogas.seqprep import local_seeds
+
+        # ABM log: root 10.5 has chain_size=8, root 20.6 has chain_size=1
+        rows = ["tick,pid,exit_state,contact_pid", "5,10,E2_a,-1", "6,20,E2_a,-1"]
+        prev = 10
+        for step in range(1, 8):
+            rows.append(f"{5 + step},{10 + step},E2_a,{prev}")
+            prev = 10 + step
+        gpath = tmp_path / "log.csv"
+        gpath.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        donor_fa = tmp_path / "donors.fasta"
+        donor_fa.write_text(">d_minor\nAAAAAAAAAA\n>d_major\nCCCCCCCCCC\n", encoding="utf-8")
+        donor_lin = tmp_path / "donor_lin.csv"
+        donor_lin.write_text("strain,sublineage\nd_minor,B3.6\nd_major,B3.13\n", encoding="utf-8")
+
+        sched_csv = tmp_path / "sched.csv"
+        sched_csv.write_text(
+            "tick,date,variant,clusters,sample_count\n"
+            "5,2026-01-06,B3.6,1,1\n"
+            "6,2026-01-07,B3.13,1,200\n",
+            encoding="utf-8",
+        )
+
+        out_seeds = tmp_path / "proj_seed_sequences.fasta"
+        res = local_seeds.prepare_local_seeds(
+            out_fasta=out_seeds,
+            source_fasta=donor_fa,
+            graph_csv=gpath,
+            input_schedule=sched_csv,
+            donor_lineages=donor_lin,
+            start_date="2026-01-06",
+            start_tick=5,
+        )
+        assert res["schedule_paired"] is True
+        man_path = tmp_path / "proj_seed_manifest.csv"
+        assert man_path.is_file()
+        man = pd.read_csv(man_path, dtype={"alias_pid": str}).set_index("alias_pid")
+        # Giant ABM chain 10.5 (size 8) matched B3.13 (sample_count 200) -> donor d_major
+        assert man.loc["10.5", "sublineage"] == "B3.13"
+        assert man.loc["10.5", "donor_strain"] == "d_major"
+        # Singleton 20.6 (size 1) matched B3.6 (sample_count 1) -> donor d_minor
+        assert man.loc["20.6", "sublineage"] == "B3.6"
+        assert man.loc["20.6", "donor_strain"] == "d_minor"
+
+    def test_generated_schedule_ownership_and_escape_tick_zero_passthrough(self, tmp_path: Path, capsys):
+        import pandas as pd
+        from phylogas import cli
+        from phylogas.config import Config, resolve_generated_schedule_path
+
+        # 1. ClusterTracker default schedule -> owned by prep_seeds
+        c_ct = {
+            "seeds": {"mode": "clustertracker", "output_folder": "data/importations/sequences"},
+            "population": {"state_name": "Virginia"},
+            "benchmark": {"variant_schedule": "data/importations/sequences/Virginia_importation_schedule.csv"},
+        }
+        assert resolve_generated_schedule_path(c_ct) == "data/importations/sequences/Virginia_importation_schedule.csv"
+
+        # 2. ClusterTracker with external overlay -> NOT owned by prep_seeds
+        c_ov = {
+            "seeds": {"mode": "clustertracker", "output_folder": "data/importations/sequences"},
+            "population": {"state_name": "Virginia"},
+            "benchmark": {"variant_schedule": "data/variant_overlays/Virginia_importation_schedule.csv"},
+        }
+        assert resolve_generated_schedule_path(c_ov) is None
+
+        # 3. local_fasta with schedule under results_dir -> owned by prep_seeds;
+        #    local_fasta pointing at an existing static overlay file -> NOT owned
+        static_ov = tmp_path / "static_overlay.csv"
+        static_ov.write_text("tick,date,variant,clusters,sample_count\n1,2021-01-02,AY.44,1,10\n", encoding="utf-8")
+        c_lf_gen = {
+            "results_dir": str(tmp_path / "results"),
+            "seeds": {"mode": "local_fasta", "source_fasta": str(tmp_path / "d.fa")},
+            "benchmark": {"variant_source": "schedule", "variant_schedule": str(tmp_path / "results/00_seeds/gen_sched.csv")},
+        }
+        assert resolve_generated_schedule_path(c_lf_gen) == str(tmp_path / "results/00_seeds/gen_sched.csv")
+
+        c_lf_static = {
+            "results_dir": str(tmp_path / "results"),
+            "seeds": {"mode": "local_fasta", "source_fasta": str(tmp_path / "d.fa")},
+            "benchmark": {"variant_source": "schedule", "variant_schedule": str(static_ov)},
+        }
+        assert resolve_generated_schedule_path(c_lf_static) is None
+
+        # 4. ESCAPE config with abm.tick_zero="" (`auto` from tree.parquet) passes
+        #    derived `--tick_zero 2026-12-06` through `phylogas prep-seeds --dry-run`!
+        pytest.importorskip("pyarrow")
+        esc_dir = tmp_path / "esc_run"
+        esc_dir.mkdir()
+        pd.DataFrame(
+            {
+                "pid": [1, 2],
+                "tick_infected": [10, 12],
+                "date_infected": ["2026-12-16", "2026-12-18"],
+                "infector_pid": [-1, 1],
+            }
+        ).to_parquet(esc_dir / "tree.parquet", index=False)
+
+        esc_cfg = tmp_path / "esc_ct.yaml"
+        esc_cfg.write_text(
+            "\n".join(
+                [
+                    "project_name: 'esc_ct'",
+                    "abm:",
+                    "  type: 'escape'",
+                    "  tick_zero: ''",
+                    "escape:",
+                    f"  run_dir: '{esc_dir}'",
+                    "population:",
+                    "  state: 'va'",
+                    "  state_name: 'Virginia'",
+                    "variant:",
+                    "  pango: 'B.1.617.2'",
+                    "seeds:",
+                    "  mode: 'clustertracker'",
+                    f"  output_folder: '{tmp_path / 'seeds'}'",
+                    "genetic_painter:",
+                    "  start_tick: 'auto'",
+                    "  num_ticks: 20",
+                    "  start_date: 'auto'",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cfg_loaded = Config.load(esc_cfg)
+        assert cfg_loaded.get("genetic_painter.start_tick") == 10
+        assert cfg_loaded.get("genetic_painter.start_date") == "2026-12-16"
+
+        capsys.readouterr()
+        rc = cli.main(["prep-seeds", "--config", str(esc_cfg), "--seed-mode", "--dry-run"])
+        assert rc == 0
+        out_txt = capsys.readouterr().out
+        assert "--tick_zero 2026-12-06" in out_txt

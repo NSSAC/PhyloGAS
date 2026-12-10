@@ -143,10 +143,37 @@ def cmd_paint(args) -> int:
         if cand != Path(stem) and cand.is_file():
             seed_manifest = str(cand)
 
+    seed_pairing = pick(gp + "seed_pairing", getattr(args, "seed_pairing", None))
+    seed_schedule = pick(gp + "seed_schedule", getattr(args, "seed_schedule", None))
+    if seed_schedule in ("", "none", "off", "false"):
+        seed_schedule = None
+    # When bipartite seed pairing is active and an older seed_manifest has no
+    # sample_count column yet, fall back to benchmark.variant_schedule so
+    # empirical cluster sizes are still honoured.
+    if (
+        str(seed_pairing or "").strip().lower() == "bipartite"
+        and not seed_schedule
+        and cfg is not None
+    ):
+        man_has_sc = False
+        if seed_manifest and Path(seed_manifest).is_file():
+            try:
+                with open(seed_manifest, "r", encoding="utf-8") as _mfh:
+                    hdr = _mfh.readline()
+                    man_has_sc = "sample_count" in [c.strip() for c in hdr.split(",")]
+            except OSError:
+                man_has_sc = False
+        if not man_has_sc:
+            fb_sched = cfg.get("benchmark.variant_schedule", default=None)
+            if fb_sched and Path(str(fb_sched)).is_file():
+                seed_schedule = str(fb_sched)
+
     optional = [
         ("--align_fasta", align_fasta),
         ("--seed_fasta", seed_fasta),
         ("--seed_manifest", seed_manifest),
+        ("--seed_pairing", seed_pairing),
+        ("--seed_schedule", seed_schedule),
         # Whatever platform produced it, the painter reads one EpiHiper-format
         # transmission log. For a platform that needs ingesting this is the
         # derived file, written by `phylogas ingest-abm` (rule ingest_abm).
@@ -231,7 +258,8 @@ def cmd_train(args) -> int:
         "input_graph_csv", "output_prefix", "start_date", "start_tick", "num_ticks",
         "reference", "compression", "compression_level", "compression_threads",
         "persontrait_file", "add_metadata", "painted_prefix", "initial_viral_load",
-        "mutation_rate_per_cycle", "virus", "strain_tag", "seed_fasta", "linelist_filter",
+        "mutation_rate_per_cycle", "virus", "strain_tag", "seed_fasta",
+        "seed_pairing", "seed_schedule", "linelist_filter",
     ):
         setattr(args, attr, None)
     args.mutation_model = None
@@ -243,6 +271,8 @@ def cmd_train(args) -> int:
 # --------------------------------------------------------------------------
 def cmd_prep_seeds(args) -> int:
     """Stage 0: fetch seed sequences (ClusterTracker) or stage local pathogen seeds."""
+    from .config import abm_tick_zero, resolve_generated_schedule_path
+
     cfg = _load_config(args) if args.config and Path(args.config).exists() else None
     mode = str(
         _cfg_or_flag(cfg, "seeds.mode", getattr(args, "mode", None), "clustertracker")
@@ -293,13 +323,28 @@ def cmd_prep_seeds(args) -> int:
         req_len = bool(cfg.get("seeds.require_aligned_length", default=True)) if cfg else True
         start_date = _cfg_or_flag(cfg, "genetic_painter.start_date", None, "2021-01-01")
         start_tick = int(_cfg_or_flag(cfg, "genetic_painter.start_tick", None, 0) or 0)
+        num_ticks_raw = _cfg_or_flag(cfg, "genetic_painter.num_ticks", None, None)
+        num_ticks = int(num_ticks_raw) if num_ticks_raw not in (None, "") else None
+
+        input_sched = getattr(args, "input_schedule", None) or (
+            cfg.get("seeds.variant_schedule", default=None) if cfg else None
+        )
+        if input_sched in ("", "none", "off", "false"):
+            input_sched = None
+        donor_lin = getattr(args, "donor_lineages", None) or (
+            cfg.get("seeds.donor_lineages", default=None) if cfg else None
+        )
+        if donor_lin in ("", "none", "off", "false"):
+            donor_lin = None
+
         out_sched = getattr(args, "out_schedule", None) or (
-            cfg.get("benchmark.variant_schedule", default=None) if cfg else None
+            resolve_generated_schedule_path(cfg) if cfg else None
         )
         if args.dry_run:
             print(
                 f"[dry-run] prep-seeds local_fasta: source={source_fasta or by_root} "
-                f"-> out={out_fasta} (graph={graph_csv}, sampling={sampling})"
+                f"-> out={out_fasta} (graph={graph_csv}, sampling={sampling}, "
+                f"input_schedule={input_sched}, out_schedule={out_sched})"
             )
             return 0
         try:
@@ -318,6 +363,9 @@ def cmd_prep_seeds(args) -> int:
                 require_aligned_length=req_len,
                 start_date=str(start_date) if start_date else None,
                 start_tick=start_tick,
+                num_ticks=num_ticks,
+                input_schedule=input_sched,
+                donor_lineages=donor_lin,
                 out_schedule=out_sched,
                 num_seeds=getattr(args, "num_seeds", None),
             )
@@ -327,6 +375,15 @@ def cmd_prep_seeds(args) -> int:
 
     script = _PKG / "seqprep" / "seq_prep.py"
     cmd = [sys.executable, "-u", str(script)]
+    abm_cfg_val = _cfg_or_flag(cfg, "abm.config", args.abm_config)
+    tick_zero_val = _cfg_or_flag(cfg, "abm.tick_zero", args.tick_zero)
+    if tick_zero_val in (None, "", "auto") and not abm_cfg_val and cfg is not None:
+        try:
+            derived_t0 = abm_tick_zero(cfg.data, cfg.path.parent if cfg.path else None)
+            if derived_t0 is not None:
+                tick_zero_val = derived_t0.isoformat()
+        except Exception:
+            tick_zero_val = None
     pairs = [
         ("--state", _cfg_or_flag(cfg, "population.state_name", args.state)),
         ("--pango", _cfg_or_flag(cfg, "variant.pango", args.pango)),
@@ -334,9 +391,10 @@ def cmd_prep_seeds(args) -> int:
         ("--outlier_method", _cfg_or_flag(cfg, "seeds.outlier_method", args.outlier_method)),
         # Absolute ticks for the ABM's seeding input. Preferred as a pointer to
         # the ABM's own config, so tick 0 is not a second copy of a date that
-        # EpiHiper already defines.
-        ("--abm_config", _cfg_or_flag(cfg, "abm.config", args.abm_config)),
-        ("--tick_zero", _cfg_or_flag(cfg, "abm.tick_zero", args.tick_zero)),
+        # EpiHiper already defines; for platforms like ESCAPE that date their
+        # own output, abm_tick_zero() passes the derived tick 0 through cleanly.
+        ("--abm_config", abm_cfg_val),
+        ("--tick_zero", None if tick_zero_val in ("", "auto") else tick_zero_val),
         ("--variant_start", _cfg_or_flag(cfg, "seeds.variant_start", args.variant_start)),
         ("--input_file", _cfg_or_flag(cfg, "seeds.input_file", args.input_file)),
         # Screening of candidate seeds. The ncov checkout supplies nextclade
@@ -1281,6 +1339,40 @@ def cmd_validate_config(args) -> int:
 
     # --- benchmark inputs, with auto-resolution ---------------------------
     print("\nBenchmarking inputs:")
+    seed_pairing_cfg = str(cfg.get("genetic_painter.seed_pairing", default="day") or "day").strip().lower()
+    if seed_pairing_cfg not in ("day", "bipartite", "positional"):
+        sys.exit(
+            f"ERROR: genetic_painter.seed_pairing is {seed_pairing_cfg!r}; "
+            "expected 'day', 'bipartite', or 'positional'."
+        )
+    vsrc_cfg = str(cfg.get("benchmark.variant_source", default="schedule") or "schedule").strip().lower()
+    if vsrc_cfg not in ("schedule", "simulation", "seed"):
+        sys.exit(
+            f"ERROR: benchmark.variant_source is {vsrc_cfg!r}; "
+            "expected 'schedule', 'simulation', or 'seed'."
+        )
+    print(f"  [info] {'seed pairing':32s} {seed_pairing_cfg}")
+    print(f"  [info] {'variant_benchmark source':32s} {vsrc_cfg}")
+    if seed_pairing_cfg == "bipartite" and vsrc_cfg == "schedule":
+        from .config import resolve_generated_schedule_path
+
+        gen_sched = resolve_generated_schedule_path(cfg)
+        raw_vsched = str(cfg.get("benchmark.variant_schedule", default="") or "").strip()
+        raw_ssched = str(cfg.get("genetic_painter.seed_schedule", default="") or "").strip()
+        same_sched = bool(
+            gen_sched
+            or (raw_ssched and raw_vsched and os.path.normpath(raw_ssched) == os.path.normpath(raw_vsched))
+        )
+        if same_sched:
+            print(
+                "  [note] Both `genetic_painter.seed_pairing: bipartite` and "
+                "`benchmark.variant_source: schedule` are active against the same schedule.\n"
+                "         To drive `variant_benchmark` directly from the bipartite-paired "
+                "founder sequences (avoiding a second independent bipartite match), set:\n"
+                "           benchmark.variant_source: \"seed\"\n"
+                "         (Keep `variant_source: schedule` only when overlaying a different "
+                "counterfactual prevalence schedule.)"
+            )
     for key, kind, label in (
         ("benchmark.allevents", "allevents", "all-events (ABM truth)"),
         ("benchmark.truth_mugration", "mugration", "mugration truth"),
@@ -2792,13 +2884,18 @@ def cmd_assign_variants(args) -> int:
     """Attach benchmark variant labels to transmission components.
 
     Moved here from TwinSampler: these labels are ground truth for prevalence
-    estimation, matched against a real importation schedule. TwinSampler still
-    finds the components; PhyloGAS decides what variant each one is.
+    estimation, matched against a real importation schedule, derived from the
+    founder seed genomes that painted each chain, or read from the simulation's
+    own chain attribution.
     """
     import pandas as pd
 
-    from .benchmark.variants import (assign_from_simulation, assign_variants,
-                                     VARIANT_COLUMN)
+    from .benchmark.variants import (
+        assign_from_seeds,
+        assign_from_simulation,
+        assign_variants,
+        VARIANT_COLUMN,
+    )
 
     print(f"Events   : {args.allevents}")
     events = pd.read_csv(args.allevents, dtype={"alias_pid": str, "alias_contact": str,
@@ -2814,10 +2911,29 @@ def cmd_assign_variants(args) -> int:
         labels.columns = [c.strip() for c in labels.columns]
         out = assign_from_simulation(events, labels, column=args.column,
                                      label_column=args.sim_label_column)
+    elif getattr(args, "seed_assignments", None) or getattr(args, "painted_metadata", None):
+        sa = getattr(args, "seed_assignments", None)
+        pm = getattr(args, "painted_metadata", None)
+        sm = getattr(args, "seed_manifest", None)
+        print(
+            f"Seeds    : {sa or pm}  (founder-sequence derived labels"
+            + (f", manifest={sm}" if sm else "")
+            + ")"
+        )
+        out = assign_from_seeds(
+            events,
+            seed_assignments=sa,
+            painted_metadata=pm,
+            seed_manifest=sm,
+            column=args.column,
+        )
     else:
         if not args.schedule:
-            sys.exit("ERROR: give --schedule (the importation schedule) or "
-                     "--sim-labels (the simulation's own chain labels).")
+            sys.exit(
+                "ERROR: give --schedule (the importation schedule), "
+                "--seed-assignments / --painted-metadata (painted founder seed labels), "
+                "or --sim-labels (the simulation's own chain labels)."
+            )
         print(f"Schedule : {args.schedule}")
         schedule = pd.read_csv(args.schedule)
         out = assign_variants(events, schedule, mode=args.mode, column=args.column)
@@ -3318,6 +3434,13 @@ def build_parser() -> argparse.ArgumentParser:
                     choices=["entropy_analysis", "generate_sequence", "both"])
     sp.add_argument("--align-fasta", dest="align_fasta")
     sp.add_argument("--seed-fasta", dest="seed_fasta")
+    sp.add_argument("--seed-pairing", dest="seed_pairing", default=None,
+                    choices=["day", "bipartite", "positional"],
+                    help="How seed sequences are paired to ABM root introductions "
+                         "(config: genetic_painter.seed_pairing; default 'day')")
+    sp.add_argument("--seed-schedule", dest="seed_schedule", default=None,
+                    help="Optional importation/label schedule CSV driving `--seed-pairing bipartite` "
+                         "(config: genetic_painter.seed_schedule)")
     sp.add_argument("--emit-reference", dest="emit_reference",
                     action="store_true", default=None,
                     help="Write the reference as the first output record. Off by "
@@ -3415,6 +3538,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Local donor seed FASTA for --mode local_fasta (config: seeds.source_fasta)")
     sp.add_argument("--out", dest="out", default=None,
                     help="Output seed FASTA path for --mode local_fasta (default: genetic_painter.seed_fasta)")
+    sp.add_argument("--input-schedule", dest="input_schedule", default=None,
+                    help="Optional input schedule CSV (tick,date,variant,clusters,sample_count) "
+                         "driving bipartite seed-to-chain assignment in --mode local_fasta "
+                         "(config: seeds.variant_schedule)")
+    sp.add_argument("--donor-lineages", dest="donor_lineages", default=None,
+                    help="Optional CSV/TSV mapping donor strain IDs to sublineage/clade labels "
+                         "(config: seeds.donor_lineages)")
     sp.add_argument("--out-schedule", dest="out_schedule", default=None,
                     help="Optional output schedule CSV for --mode local_fasta")
     sp.add_argument("--reference", dest="reference", default=None,
@@ -3825,8 +3955,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--sim-label-column", dest="sim_label_column", default=None,
                     help="Column in --sim-labels to use (default: root_source, "
                          "else root_pid)")
+    sp.add_argument("--seed-assignments", dest="seed_assignments", default=None,
+                    help="Founder seed assignment CSV (<output_prefix>.seed_assignments.csv) "
+                         "written by `phylogas paint`, for `benchmark.variant_source: seed`")
+    sp.add_argument("--painted-metadata", dest="painted_metadata", default=None,
+                    help="Painted metadata TSV (.xz/.gz supported) fallback for "
+                         "`benchmark.variant_source: seed`")
+    sp.add_argument("--seed-manifest", dest="seed_manifest", default=None,
+                    help="Optional seed manifest CSV (*_seed_manifest.csv) mapping founder "
+                         "strain IDs to sublineage/clade labels")
     sp.add_argument("--mode", default="bipartite", choices=["bipartite", "temporal"],
-                    help="Matching strategy (default: bipartite)")
+                    help="Matching strategy for --schedule (default: bipartite)")
     sp.add_argument("--column", default="variant_benchmark",
                     help="Output column name (default: variant_benchmark)")
     sp.add_argument("--out", required=True, help="Output CSV (.xz supported)")

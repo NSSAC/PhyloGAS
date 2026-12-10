@@ -234,17 +234,22 @@ def seed_plan(clusters: pd.DataFrame) -> pd.DataFrame:
     """The seed strain per importation: each cluster's EARLIEST sample.
 
     `fallbacks` holds the remaining samples, oldest first, for clusters whose
-    preferred sequence cannot be retrieved.
+    preferred sequence cannot be retrieved. `sample_count` preserves the
+    cluster's empirical size so bipartite seed-to-chain pairing can match
+    large simulated transmission chains to large real-world clusters.
     """
     rows = []
     for row in clusters.itertuples(index=False):
         ordered = row.samples_ordered
         if not ordered:
             continue
+        raw_sc = getattr(row, "sample_count", 1)
+        sc = int(raw_sc) if (raw_sc is not None and not pd.isna(raw_sc)) else 1
         rows.append({
             "cluster_id": getattr(row, "cluster_id", ""),
             "variant": row.variant,
             "sublineage": getattr(row, "sublineage", row.variant),
+            "sample_count": sc,
             "intro_date": row.intro_date,
             "strain": ordered[0][1],
             "seed_date": ordered[0][0],

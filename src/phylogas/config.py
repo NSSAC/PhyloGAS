@@ -369,3 +369,83 @@ class Config:
     def __repr__(self) -> str:
         name = self.get("project_name", default="<unnamed>")
         return f"<Config project_name={name!r} path={self.path}>"
+
+
+def resolve_generated_schedule_path(cfg, expand=None) -> str | None:
+    """Return ``benchmark.variant_schedule`` when ``rule prep_seeds`` is its
+    producer, or ``None`` when it names a static external overlay input (or is
+    unset).
+
+    Keeping this single predicate shared between ``Snakefile`` and ``cli.py``
+    ensures Snakemake declares ``schedule`` as an ``output:`` of ``prep_seeds``
+    if and only if ``prep_seeds`` will actually generate it -- never clobbering
+    a pre-existing static overlay file such as
+    ``data/variant_overlays/Virginia_importation_schedule.csv``.
+    """
+    exp = expand or (lambda x: x)
+
+    def _lookup(dotted: str, default=None):
+        if not isinstance(cfg, dict) and hasattr(cfg, "get"):
+            val = cfg.get(dotted, default=default)
+        else:
+            node = cfg
+            for part in dotted.split("."):
+                if not isinstance(node, dict) or part not in node:
+                    val = default
+                    break
+                node = node[part]
+            else:
+                val = node
+        if val is None:
+            val = default
+        return exp(val) if isinstance(val, str) else val
+
+    raw_sched = str(_lookup("benchmark.variant_schedule", "") or "").strip()
+    if not raw_sched or raw_sched.lower() in ("none", "off", "false", "skip"):
+        return None
+
+    norm_sched = os.path.normpath(raw_sched)
+    mode = str(_lookup("seeds.mode", "clustertracker") or "clustertracker").strip().lower()
+
+    if mode == "clustertracker":
+        folder = str(_lookup("seeds.output_folder", "data/importations/sequences") or "data/importations/sequences").strip()
+        state_name = str(_lookup("population.state_name", "Virginia") or "Virginia").strip().replace(" ", "_")
+        ct_default = os.path.normpath(f"{folder}/{state_name}_importation_schedule.csv")
+        return raw_sched if norm_sched == ct_default else None
+
+    if mode == "local_fasta":
+        has_pool = bool(
+            str(_lookup("seeds.source_fasta", "") or "").strip()
+            or (_lookup("seeds.source_fasta_by_root_source", None) or {})
+        )
+        if not has_pool:
+            return None
+        input_sched = str(_lookup("seeds.variant_schedule", "") or "").strip()
+        if input_sched and os.path.normpath(input_sched) == norm_sched:
+            return None
+        flag = _lookup("seeds.write_variant_schedule", "auto")
+        if flag is True or str(flag).strip().lower() in ("true", "1", "yes", "on"):
+            return raw_sched
+        if flag is False or str(flag).strip().lower() in ("false", "0", "no", "off"):
+            return None
+
+        # "auto": paths under results_dir or seeds.output_folder are pipeline-generated;
+        # paths elsewhere (e.g. data/variant_overlays/...) are generated only if absent.
+        results_root = os.path.normpath(str(_lookup("results_dir", "results") or "results"))
+        seeds_folder = str(_lookup("seeds.output_folder", "") or "").strip()
+        under_results = (norm_sched == results_root) or norm_sched.startswith(results_root + os.sep)
+        under_seeds = bool(
+            seeds_folder
+            and (
+                norm_sched == os.path.normpath(seeds_folder)
+                or norm_sched.startswith(os.path.normpath(seeds_folder) + os.sep)
+            )
+        )
+        if under_results or under_seeds:
+            return raw_sched
+        if os.path.exists(raw_sched):
+            return None
+        vsrc = str(_lookup("benchmark.variant_source", "schedule") or "schedule").strip().lower()
+        return raw_sched if vsrc == "schedule" else None
+
+    return None
