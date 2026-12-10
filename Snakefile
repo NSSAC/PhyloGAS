@@ -497,6 +497,7 @@ _LOCAL_SEED_SOURCE = str(cfg("seeds.source_fasta", "") or "").strip()
 _LOCAL_SEED_BY_ROOT = cfg("seeds.source_fasta_by_root_source", None) or {}
 _LOCAL_SEED_IN_SCHED = str(cfg("seeds.variant_schedule", "") or "").strip()
 _LOCAL_SEED_DONOR_LIN = str(cfg("seeds.donor_lineages", "") or "").strip()
+_LOCAL_SEED_DONOR_META = str(cfg("seeds.donor_metadata", "") or "").strip()
 
 try:
     from phylogas.config import resolve_generated_schedule_path as _resolve_gen_sched
@@ -531,6 +532,8 @@ def _local_seed_inputs(wildcards):
         ins["input_schedule"] = _LOCAL_SEED_IN_SCHED
     if _LOCAL_SEED_DONOR_LIN and _LOCAL_SEED_DONOR_LIN.lower() not in ("none", "off", "false"):
         ins["donor_lineages"] = _LOCAL_SEED_DONOR_LIN
+    if _LOCAL_SEED_DONOR_META and _LOCAL_SEED_DONOR_META.lower() not in ("none", "off", "false"):
+        ins["donor_metadata"] = _LOCAL_SEED_DONOR_META
     return ins
 
 
@@ -605,6 +608,10 @@ elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
                 sampling=cfg("seeds.sampling", "cycle"),
                 seed=cfg("random_seed", 42),
                 painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+                donor_date_mode=cfg("seeds.donor_date_mode", ""),
+                donor_date_min=cfg("seeds.donor_date_min", ""),
+                donor_date_max=cfg("seeds.donor_date_max", ""),
+                donor_window_days=cfg("seeds.donor_window_days", 21),
                 chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
             shell:
                 "phylogas prep-seeds --config {params.config} --mode local_fasta "
@@ -624,6 +631,10 @@ elif _LOCAL_SEED_SOURCE or _LOCAL_SEED_BY_ROOT:
                 sampling=cfg("seeds.sampling", "cycle"),
                 seed=cfg("random_seed", 42),
                 painted_prefix=cfg("genetic_painter.painted_prefix", "E2"),
+                donor_date_mode=cfg("seeds.donor_date_mode", ""),
+                donor_date_min=cfg("seeds.donor_date_min", ""),
+                donor_date_max=cfg("seeds.donor_date_max", ""),
+                donor_window_days=cfg("seeds.donor_window_days", 21),
                 chains_arg=(f" --chains {ABM_CHAINS}" if (ABM_NEEDS_INGEST and ABM_CHAINS) else ""),
             shell:
                 "phylogas prep-seeds --config {params.config} --mode local_fasta "

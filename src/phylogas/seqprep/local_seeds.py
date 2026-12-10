@@ -35,6 +35,7 @@ from . import seed_qc as qc
 
 VALID_SEED_MODES = ("clustertracker", "local_fasta")
 VALID_SAMPLING_MODES = ("cycle", "random")
+VALID_DONOR_DATE_MODES = ("", "off", "auto", "window", "sliding")
 
 
 def _open_text_auto(path: str | Path, mode: str = "rt"):
@@ -165,6 +166,132 @@ def _read_chain_root_sources(chains_csv: str | Path | None) -> dict[str, str]:
                 if al and rs and al not in out:
                     out[al] = rs
     return out
+
+
+def _parse_donor_date_value(raw_date: str | None, raw_num_date: str | None = None) -> _dt.date | None:
+    """Parse an ISO ``YYYY-MM-DD`` date or decimal ``num_date`` into a :class:`datetime.date`."""
+    import calendar
+    import math
+
+    s = str(raw_date or "").strip()
+    if s and "XX" not in s.upper():
+        try:
+            return _dt.date.fromisoformat(s[:10])
+        except ValueError:
+            pass
+    ns = str(raw_num_date or s or "").strip()
+    if ns:
+        try:
+            dy = float(ns)
+            if math.isfinite(dy) and 1900 <= dy <= 2200:
+                yr = int(math.floor(dy))
+                days = 366 if calendar.isleap(yr) else 365
+                off = min(days - 1, max(0, int(round((dy - yr) * days))))
+                return _dt.date(yr, 1, 1) + _dt.timedelta(days=off)
+        except ValueError:
+            pass
+    return None
+
+
+def _discover_donor_metadata_path(
+    donor_metadata: str | Path | None,
+    source_fasta: str | Path | None,
+    source_fasta_by_root_source: Mapping[str, str | Path] | None,
+) -> Path | None:
+    if donor_metadata and str(donor_metadata).strip().lower() not in ("", "none", "off", "false"):
+        p = Path(donor_metadata)
+        if not p.is_file():
+            raise FileNotFoundError(f"Donor metadata file not found: {p}")
+        return p
+    cand_dirs: list[Path] = []
+    if source_fasta:
+        cand_dirs.append(Path(source_fasta).parent)
+    if source_fasta_by_root_source:
+        for fp in source_fasta_by_root_source.values():
+            if fp:
+                cand_dirs.append(Path(fp).parent)
+    seen: set[Path] = set()
+    for d in cand_dirs:
+        if d in seen or not d.is_dir():
+            continue
+        seen.add(d)
+        matches = sorted(d.glob("*_donor_metadata.tsv")) + sorted(d.glob("*_donor_metadata.csv"))
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _load_donor_dates(meta_path: Path | None) -> dict[str, _dt.date]:
+    """Load ``strain -> datetime.date`` from a donor metadata TSV/CSV."""
+    out: dict[str, _dt.date] = {}
+    if meta_path is None or not meta_path.is_file():
+        return out
+    with _open_text_auto(meta_path, "rt") as fh:
+        first = fh.readline()
+        if not first:
+            return out
+        dl = "\t" if first.count("\t") > first.count(",") else ","
+        cols = [c.strip() for c in next(csv.reader([first], delimiter=dl))]
+        c_idx = {c.lower(): i for i, c in enumerate(cols)}
+        i_id = next((c_idx[k] for k in ("strain", "id", "seq_id", "donor_strain", "name") if k in c_idx), 0)
+        i_dt = next((c_idx[k] for k in ("date", "collection_date", "sample_date", "intro_date") if k in c_idx), None)
+        i_nd = c_idx.get("num_date")
+        if i_dt is None and i_nd is None:
+            return out
+        req_max = max(x for x in (i_id, i_dt, i_nd) if x is not None)
+        for row in csv.reader(fh, delimiter=dl):
+            if len(row) <= req_max:
+                continue
+            sid = row[i_id].strip()
+            if not sid:
+                continue
+            dt_val = _parse_donor_date_value(
+                row[i_dt].strip() if i_dt is not None else None,
+                row[i_nd].strip() if i_nd is not None else None,
+            )
+            if dt_val is not None:
+                out[sid] = dt_val
+    return out
+
+
+def _filter_pool_by_date_window(
+    pool_list: list[tuple[str, str]],
+    donor_dates: Mapping[str, _dt.date],
+    min_dt: _dt.date | None,
+    max_dt: _dt.date | None,
+) -> tuple[list[tuple[str, str]], int]:
+    """Restrict ``pool_list`` to donors collected within ``[min_dt, max_dt]``.
+
+    If no donor falls inside the window, falls back to the ``min(5, N)`` dated
+    donors nearest the window midpoint (returning fallback count > 0).
+    """
+    if (min_dt is None and max_dt is None) or not donor_dates:
+        return pool_list, 0
+
+    kept: list[tuple[str, str]] = []
+    dated_all: list[tuple[int, str, str]] = []
+    anchor = (
+        min_dt + _dt.timedelta(days=(max_dt - min_dt).days // 2)
+        if (min_dt and max_dt)
+        else (min_dt or max_dt)
+    )
+    for did, dseq in pool_list:
+        base_id = did.split("__dup", 1)[0]
+        dt_val = donor_dates.get(did) or donor_dates.get(base_id)
+        if dt_val is None:
+            continue
+        gap = abs((dt_val - anchor).days) if anchor else 0
+        dated_all.append((gap, did, dseq))
+        if (min_dt is None or dt_val >= min_dt) and (max_dt is None or dt_val <= max_dt):
+            kept.append((did, dseq))
+
+    if kept:
+        return kept, 0
+    if dated_all:
+        dated_all.sort(key=lambda x: x[0])
+        fb = [(did, dseq) for _, did, dseq in dated_all[: min(5, len(dated_all))]]
+        return fb, len(fb)
+    return pool_list, 0
 
 
 def _load_donor_lineages(donor_lineages: Mapping[str, str] | str | Path | None) -> dict[str, str]:
@@ -413,6 +540,11 @@ def prepare_local_seeds(
     num_ticks: int | None = None,
     input_schedule: str | Path | None = None,
     donor_lineages: Mapping[str, str] | str | Path | None = None,
+    donor_metadata: str | Path | None = None,
+    donor_date_mode: str = "",
+    donor_date_min: str | None = None,
+    donor_date_max: str | None = None,
+    donor_window_days: int = 21,
     out_manifest: str | Path | bool | None = None,
     out_schedule: str | Path | None = None,
     out_qc_report: str | Path | None = None,
@@ -425,6 +557,33 @@ def prepare_local_seeds(
         raise ValueError(
             f"seeds.sampling is {sampling!r}; expected one of {VALID_SAMPLING_MODES}"
         )
+    date_mode_norm = str(donor_date_mode or "").strip().lower()
+    if date_mode_norm not in VALID_DONOR_DATE_MODES:
+        raise ValueError(
+            f"seeds.donor_date_mode is {donor_date_mode!r}; expected one of "
+            f"{('off', 'window', 'sliding')}"
+        )
+    min_dt = _parse_donor_date_value(donor_date_min) if donor_date_min else None
+    max_dt = _parse_donor_date_value(donor_date_max) if donor_date_max else None
+    if donor_date_min and min_dt is None:
+        raise ValueError(f"Invalid seeds.donor_date_min {donor_date_min!r}; expected YYYY-MM-DD")
+    if donor_date_max and max_dt is None:
+        raise ValueError(f"Invalid seeds.donor_date_max {donor_date_max!r}; expected YYYY-MM-DD")
+    if min_dt and max_dt and min_dt > max_dt:
+        raise ValueError(
+            f"seeds.donor_date_min ({donor_date_min}) is after seeds.donor_date_max ({donor_date_max})"
+        )
+    if date_mode_norm in ("", "auto") and (min_dt is not None or max_dt is not None):
+        date_mode_norm = "window"
+    elif date_mode_norm in ("", "auto"):
+        date_mode_norm = "off"
+    if date_mode_norm == "sliding" and min_dt is None:
+        raise ValueError(
+            "seeds.donor_date_mode is 'sliding', which requires seeds.donor_date_min "
+            "(the reservoir anchor date corresponding to genetic_painter.start_tick)."
+        )
+    half_win = max(1, int(donor_window_days or 21))
+
     qc_norm = str(qc_mode or "basic").strip().lower()
     if qc_norm == "nextclade":
         # In local_fasta mode, Nextclade's SARS-CoV-2 dataset does not apply; degrade
@@ -437,6 +596,17 @@ def prepare_local_seeds(
         ref_recs = read_fasta_records(reference_fasta)
         if ref_recs:
             ref_len = len(ref_recs[0][1])
+
+    resolved_meta_path = _discover_donor_metadata_path(
+        donor_metadata, source_fasta, source_fasta_by_root_source
+    )
+    donor_dates = _load_donor_dates(resolved_meta_path)
+    if date_mode_norm in ("window", "sliding") and not donor_dates:
+        raise ValueError(
+            f"seeds.donor_date_mode is {date_mode_norm!r}, but no donor collection dates "
+            "were found. Set seeds.donor_metadata to a TSV/CSV with `strain` and `date` "
+            "(written automatically by `phylogas extract-auspice-msa`)."
+        )
 
     lineage_map = _load_donor_lineages(donor_lineages)
     pools: dict[str, list[tuple[str, str]]] = {}
@@ -494,6 +664,16 @@ def prepare_local_seeds(
             combined.extend(pools[k])
         pools["__default__"] = combined
 
+    if date_mode_norm == "window":
+        for pkey in list(pools.keys()):
+            filtered_p, fb_n = _filter_pool_by_date_window(pools[pkey], donor_dates, min_dt, max_dt)
+            if fb_n and pkey != "__default__":
+                print(
+                    f"  [note] pool '{pkey}' had 0 donors inside "
+                    f"[{min_dt or '-inf'}..{max_dt or '+inf'}]; using {fb_n} nearest dated donor(s)."
+                )
+            pools[pkey] = filtered_p
+
     if out_qc_report and all_qc_rows:
         qc.write_report(Path(out_qc_report), all_qc_rows)
 
@@ -529,6 +709,7 @@ def prepare_local_seeds(
     base_dt = _dt.date.fromisoformat(str(start_date)[:10]) if start_date else _dt.date(2021, 1, 1)
 
     if intros:
+        eff_anchor_tick = int(start_tick) if int(start_tick) > 0 else int(min(x["tick"] for x in intros))
         for idx_i, intro in enumerate(intros, start=1):
             matched_var, matched_sc = (
                 schedule_matches[idx_i - 1]
@@ -538,17 +719,30 @@ def prepare_local_seeds(
             rsrc = matched_var or str(intro.get("root_source") or "").strip()
             pool_key = rsrc if (rsrc and rsrc in pools) else "__default__"
             pool_list = pools[pool_key]
-            if sampling_norm == "random":
-                donor_id, donor_seq = rng.choice(pool_list)
-            else:
-                pos = pool_counters[pool_key] % len(pool_list)
-                pool_counters[pool_key] += 1
-                donor_id, donor_seq = pool_list[pos]
             t_val = int(intro["tick"])
+            if date_mode_norm == "sliding" and min_dt is not None:
+                target_dt = min_dt + _dt.timedelta(days=max(0, t_val - eff_anchor_tick))
+                if max_dt is not None and target_dt > max_dt:
+                    target_dt = max_dt
+                win_lo = target_dt - _dt.timedelta(days=half_win)
+                win_hi = target_dt + _dt.timedelta(days=half_win)
+                if max_dt is not None and win_hi > max_dt:
+                    win_hi = max_dt
+                cand_list, _ = _filter_pool_by_date_window(pool_list, donor_dates, win_lo, win_hi)
+            else:
+                cand_list = pool_list
+
+            if sampling_norm == "random":
+                donor_id, donor_seq = rng.choice(cand_list)
+            else:
+                pos = pool_counters[pool_key] % len(cand_list)
+                pool_counters[pool_key] += 1
+                donor_id, donor_seq = cand_list[pos]
             rec_id = f"{donor_id}__intro{idx_i}_t{t_val}"
             emitted.append((rec_id, donor_seq))
 
             base_donor = donor_id.split("__dup", 1)[0]
+            d_dt = donor_dates.get(donor_id) or donor_dates.get(base_donor)
             donor_lin = lineage_map.get(donor_id) or lineage_map.get(base_donor) or ""
             var_label = (
                 matched_var
@@ -565,6 +759,7 @@ def prepare_local_seeds(
                     "order": idx_i - 1,
                     "strain": rec_id,
                     "donor_strain": base_donor,
+                    "donor_date": d_dt.isoformat() if d_dt else "",
                     "alias_pid": str(intro["alias_pid"]),
                     "cluster_id": f"local_{idx_i}",
                     "sublineage": var_label,
@@ -585,6 +780,7 @@ def prepare_local_seeds(
             rec_id = donor_id if target_n <= len(base_pool) else f"{donor_id}__seed{idx_i + 1}"
             emitted.append((rec_id, donor_seq))
             base_donor = donor_id.split("__dup", 1)[0]
+            d_dt = donor_dates.get(donor_id) or donor_dates.get(base_donor)
             donor_lin = lineage_map.get(donor_id) or lineage_map.get(base_donor) or ""
             var_label = donor_lin or (base_donor if len(base_pool) <= 32 else default_variant)
             manifest_rows.append(
@@ -592,6 +788,7 @@ def prepare_local_seeds(
                     "order": idx_i,
                     "strain": rec_id,
                     "donor_strain": base_donor,
+                    "donor_date": d_dt.isoformat() if d_dt else "",
                     "alias_pid": "",
                     "cluster_id": f"local_{idx_i + 1}",
                     "sublineage": var_label,
@@ -616,6 +813,7 @@ def prepare_local_seeds(
             "order",
             "strain",
             "donor_strain",
+            "donor_date",
             "alias_pid",
             "cluster_id",
             "sublineage",
@@ -643,6 +841,11 @@ def prepare_local_seeds(
         "mode": "local_fasta",
         "sampling": sampling_norm,
         "qc_mode": qc_norm,
+        "donor_date_mode": date_mode_norm,
+        "donor_date_min": min_dt.isoformat() if min_dt else None,
+        "donor_date_max": max_dt.isoformat() if max_dt else None,
+        "donor_window_days": half_win if date_mode_norm == "sliding" else None,
+        "donor_metadata": str(resolved_meta_path) if resolved_meta_path else None,
         "reference_length": ref_len,
         "n_donor_pools": len(pools),
         "n_donors_accepted": sum(len(v) for k, v in pools.items() if k != "__default__")
@@ -654,9 +857,14 @@ def prepare_local_seeds(
         "out_manifest": str(manifest_path) if (manifest_path and manifest_rows) else None,
         "out_schedule": str(out_schedule) if (out_schedule and schedule_counts) else None,
     }
+    date_banner = (
+        f", date_filter={date_mode_norm}[{min_dt or '-inf'}..{max_dt or '+inf'}]"
+        if date_mode_norm != "off"
+        else ""
+    )
     print(
         f"[prep-seeds local_fasta] Screened {summary['n_donors_accepted']} donor genome(s) "
-        f"(len={ref_len or len(emitted[0][1]):,} nt) -> wrote {len(emitted):,} seed record(s) "
-        f"to {out_path}"
+        f"(len={ref_len or len(emitted[0][1]):,} nt{date_banner}) -> wrote {len(emitted):,} "
+        f"seed record(s) to {out_path}"
     )
     return summary

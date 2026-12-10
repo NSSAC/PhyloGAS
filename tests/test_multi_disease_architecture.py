@@ -1116,3 +1116,107 @@ class TestBipartiteSeedPairingAndSeedVariantSource:
         assert rc == 0
         out_txt = capsys.readouterr().out
         assert "--tick_zero 2026-12-06" in out_txt
+
+    def test_auspice_donor_metadata_and_local_seeds_date_window_and_sliding(self, tmp_path: Path):
+        import gzip
+        import json
+        import pandas as pd
+        from phylogas import cli
+        from phylogas.seqprep import local_seeds
+
+        # 1. Auspice JSON with 3 cattle tips across March 2024, July 2024, and October 2025
+        aus = {
+            "meta": {"genome_annotations": {"nuc": {"start": 1, "end": 10}}},
+            "root_sequence": {"nuc": "AAAAAAAAAA"},
+            "tree": {
+                "name": "NODE_0",
+                "children": [
+                    {
+                        "name": "A/Cattle/Early/2024",
+                        "branch_attrs": {"mutations": {"nuc": ["A1C"]}},
+                        "node_attrs": {"host": {"value": "Cattle"}, "num_date": {"value": 2024.18}},  # ~2024-03-07
+                    },
+                    {
+                        "name": "A/Cattle/Mid/2024",
+                        "branch_attrs": {"mutations": {"nuc": ["A1C", "A2C", "A3C"]}},
+                        "node_attrs": {"host": {"value": "Cattle"}, "num_date": {"value": 2024.53}},  # ~2024-07-13
+                    },
+                    {
+                        "name": "A/Cattle/Late/2025",
+                        "branch_attrs": {"mutations": {"nuc": ["A1C", "A2C", "A3C", "A4C", "A5C", "A6C"]}},
+                        "node_attrs": {"host": {"value": "Cattle"}, "num_date": {"value": 2025.78}},  # ~2025-10-12
+                    },
+                ],
+            },
+        }
+        jpath = tmp_path / "dated_auspice.json.gz"
+        with gzip.open(jpath, "wt", encoding="utf-8") as fh:
+            json.dump(aus, fh)
+
+        hdir = tmp_path / "h5n1_dated"
+        assert (
+            cli.main(
+                [
+                    "extract-auspice-msa",
+                    "--auspice-json",
+                    str(jpath),
+                    "--outdir",
+                    str(hdir),
+                    "--prefix",
+                    "h5",
+                ]
+            )
+            == 0
+        )
+        meta_tsv = hdir / "h5_donor_metadata.tsv"
+        assert meta_tsv.is_file()
+        meta_df = pd.read_csv(meta_tsv, sep="\t").set_index("strain")
+        assert int(meta_df.loc["A/Cattle/Early/2024", "snps_from_root"]) == 1
+        assert int(meta_df.loc["A/Cattle/Mid/2024", "snps_from_root"]) == 3
+        assert int(meta_df.loc["A/Cattle/Late/2025", "snps_from_root"]) == 6
+
+        # 2. ABM log with an early intro at tick 10 and a +125-day intro at tick 135
+        gpath = tmp_path / "abm.csv"
+        gpath.write_text(
+            "tick,pid,exit_state,contact_pid\n10,101,E2_a,-1\n135,202,E2_a,-1\n",
+            encoding="utf-8",
+        )
+
+        # 2a. Static `window` mode [2024-06-01 .. 2024-08-31]: both intros must draw Mid/2024 (excluding 2025!)
+        win_out = tmp_path / "win_seed_sequences.fasta"
+        local_seeds.prepare_local_seeds(
+            out_fasta=win_out,
+            source_fasta=hdir / "h5_zoonotic_spill_donors.fasta",
+            donor_metadata=meta_tsv,
+            donor_date_mode="window",
+            donor_date_min="2024-06-01",
+            donor_date_max="2024-08-31",
+            graph_csv=gpath,
+            start_tick=10,
+            start_date="2027-01-10",
+            sampling="random",
+        )
+        win_man = pd.read_csv(tmp_path / "win_seed_manifest.csv", dtype={"alias_pid": str}).set_index("alias_pid")
+        assert win_man.loc["101.10", "donor_strain"] == "A/Cattle/Mid/2024"
+        assert win_man.loc["202.135", "donor_strain"] == "A/Cattle/Mid/2024"
+
+        # 2b. `sliding` mode anchored at 2024-03-01 (+/- 21d), ceiling 2024-08-31:
+        #     tick 10 (offset 0d -> ~2024-03-01) draws Early/2024;
+        #     tick 135 (offset +125d -> ~2024-07-04) draws Mid/2024; Late/2025 is never drawn!
+        slide_out = tmp_path / "slide_seed_sequences.fasta"
+        local_seeds.prepare_local_seeds(
+            out_fasta=slide_out,
+            source_fasta=hdir / "h5_zoonotic_spill_donors.fasta",
+            donor_metadata=meta_tsv,
+            donor_date_mode="sliding",
+            donor_date_min="2024-03-01",
+            donor_date_max="2024-08-31",
+            donor_window_days=21,
+            graph_csv=gpath,
+            start_tick=10,
+            start_date="2027-01-10",
+            sampling="random",
+        )
+        slide_man = pd.read_csv(tmp_path / "slide_seed_manifest.csv", dtype={"alias_pid": str}).set_index("alias_pid")
+        assert slide_man.loc["101.10", "donor_strain"] == "A/Cattle/Early/2024"
+        assert slide_man.loc["202.135", "donor_strain"] == "A/Cattle/Mid/2024"

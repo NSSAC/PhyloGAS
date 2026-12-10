@@ -123,6 +123,12 @@ seeds:
   #     spill: "{data_dir}/pathogen/zoonotic_spill_seeds.fasta"
   #     conf:  "{data_dir}/pathogen/human_travel_seeds.fasta"
   #   donor_lineages: ""        # optional CSV/TSV (strain,sublineage) labelling donor records
+  #   donor_metadata: ""        # optional TSV/CSV (strain,date[,num_date,...]); auto-detected
+  #                             # beside `extract-auspice-msa` outputs when omitted
+  #   donor_date_mode: "off"    # "off" | "window" ([min..max]) | "sliding" (min + tick_offset +/- window_days)
+  #   donor_date_min: ""        # YYYY-MM-DD (window lower bound, or sliding reservoir anchor date)
+  #   donor_date_max: ""        # YYYY-MM-DD (window upper bound / sliding ceiling)
+  #   donor_window_days: 21     # half-window (days) for `donor_date_mode: "sliding"`
   #   variant_schedule: ""      # optional input schedule (tick,date,variant,clusters,sample_count)
   #                             # to bipartite-match ABM chains and draw matching donor genomes
   #   write_variant_schedule: "auto"  # "auto" | true | false (emit benchmark.variant_schedule)

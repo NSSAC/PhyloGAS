@@ -337,6 +337,25 @@ def cmd_prep_seeds(args) -> int:
         if donor_lin in ("", "none", "off", "false"):
             donor_lin = None
 
+        donor_meta = getattr(args, "donor_metadata", None) or (
+            cfg.get("seeds.donor_metadata", default=None) if cfg else None
+        )
+        if donor_meta in ("", "none", "off", "false"):
+            donor_meta = None
+        donor_date_mode = str(
+            _cfg_or_flag(cfg, "seeds.donor_date_mode", getattr(args, "donor_date_mode", None), "")
+            or ""
+        ).strip()
+        donor_date_min = _cfg_or_flag(cfg, "seeds.donor_date_min", getattr(args, "donor_date_min", None), None)
+        if donor_date_min in ("", "none", "off", "false"):
+            donor_date_min = None
+        donor_date_max = _cfg_or_flag(cfg, "seeds.donor_date_max", getattr(args, "donor_date_max", None), None)
+        if donor_date_max in ("", "none", "off", "false"):
+            donor_date_max = None
+        donor_win_days = int(
+            _cfg_or_flag(cfg, "seeds.donor_window_days", getattr(args, "donor_window_days", None), 21) or 21
+        )
+
         out_sched = getattr(args, "out_schedule", None) or (
             resolve_generated_schedule_path(cfg) if cfg else None
         )
@@ -344,6 +363,7 @@ def cmd_prep_seeds(args) -> int:
             print(
                 f"[dry-run] prep-seeds local_fasta: source={source_fasta or by_root} "
                 f"-> out={out_fasta} (graph={graph_csv}, sampling={sampling}, "
+                f"donor_date_mode={donor_date_mode or 'off'}[{donor_date_min}..{donor_date_max}], "
                 f"input_schedule={input_sched}, out_schedule={out_sched})"
             )
             return 0
@@ -366,6 +386,11 @@ def cmd_prep_seeds(args) -> int:
                 num_ticks=num_ticks,
                 input_schedule=input_sched,
                 donor_lineages=donor_lin,
+                donor_metadata=donor_meta,
+                donor_date_mode=donor_date_mode,
+                donor_date_min=str(donor_date_min) if donor_date_min else None,
+                donor_date_max=str(donor_date_max) if donor_date_max else None,
+                donor_window_days=donor_win_days,
                 out_schedule=out_sched,
                 num_seeds=getattr(args, "num_seeds", None),
             )
@@ -443,14 +468,18 @@ def cmd_filter_viable_linelist(args) -> int:
 
 def cmd_extract_auspice_msa(args) -> int:
     """Reconstruct an exact concatenated (or single-segment) aligned MSA, reference
-    FASTA, and host-stratified donor seed pools from a Nextstrain Auspice v2 JSON.
+    FASTA, donor metadata TSV, and host-stratified donor seed pools from a Nextstrain
+    Auspice v2 JSON.
     """
     from .seqprep.auspice_msa import extract_auspice_msa
 
+    d_min = getattr(args, "donor_min_date", None)
+    d_max = getattr(args, "donor_max_date", None)
     if args.dry_run:
         print(
             f"[dry-run] extract-auspice-msa: {args.auspice_json} -> {args.outdir} "
-            f"(prefix={args.prefix}, max_ambiguous={args.max_ambiguous})"
+            f"(prefix={args.prefix}, max_ambiguous={args.max_ambiguous}, "
+            f"donor_dates=[{d_min or '-inf'}..{d_max or '+inf'}])"
         )
         return 0
     try:
@@ -460,6 +489,8 @@ def cmd_extract_auspice_msa(args) -> int:
             prefix=args.prefix,
             reference_id=args.reference_id,
             max_ambiguous=float(args.max_ambiguous),
+            donor_min_date=d_min,
+            donor_max_date=d_max,
             compress_msa=not bool(args.no_compress),
             force=bool(args.force),
         )
@@ -1291,6 +1322,47 @@ def cmd_validate_config(args) -> int:
                     has_local_pool = True
         if has_local_pool:
             built.add("seed FASTA")
+        dmeta = cfg.get("seeds.donor_metadata", default=None)
+        if dmeta and str(dmeta).strip().lower() not in ("", "none", "off", "false"):
+            checks.append(("seeds.donor_metadata", "donor seed metadata"))
+            fixes["donor seed metadata"] = (
+                "run `phylogas extract-auspice-msa` (or point seeds.donor_metadata at a strain/date TSV)"
+            )
+        dmode = str(cfg.get("seeds.donor_date_mode", default="") or "").strip().lower()
+        if dmode not in ("", "off", "auto", "window", "sliding"):
+            sys.exit(
+                f"ERROR: seeds.donor_date_mode is {dmode!r}; "
+                "expected 'off', 'window', or 'sliding'."
+            )
+        dmin = str(cfg.get("seeds.donor_date_min", default="") or "").strip()
+        dmax = str(cfg.get("seeds.donor_date_max", default="") or "").strip()
+        if dmin or dmax or dmode in ("window", "sliding"):
+            import datetime as _dt
+
+            try:
+                dt_lo = _dt.date.fromisoformat(dmin[:10]) if dmin else None
+                dt_hi = _dt.date.fromisoformat(dmax[:10]) if dmax else None
+            except ValueError as exc:
+                sys.exit(f"ERROR: invalid seeds.donor_date_min/max (expected YYYY-MM-DD): {exc}")
+            if dt_lo and dt_hi and dt_lo > dt_hi:
+                sys.exit(
+                    f"ERROR: seeds.donor_date_min ({dmin}) is after seeds.donor_date_max ({dmax})."
+                )
+            if dmode == "sliding" and dt_lo is None:
+                sys.exit(
+                    "ERROR: seeds.donor_date_mode is 'sliding' but seeds.donor_date_min is unset."
+                )
+            eff_dmode = dmode if dmode in ("window", "sliding") else ("window" if (dt_lo or dt_hi) else "off")
+            if eff_dmode != "off":
+                w_extra = (
+                    f" (±{cfg.get('seeds.donor_window_days', default=21)}d)"
+                    if eff_dmode == "sliding"
+                    else ""
+                )
+                print(
+                    f"  [info] {'donor date filter':32s} {eff_dmode} "
+                    f"[{dmin or '-inf'} .. {dmax or '+inf'}]{w_extra}"
+                )
 
     # Resolved rather than looked up directly: these are produced under one
     # config key and read under another (see _seed_fasta_path).
@@ -3545,6 +3617,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--donor-lineages", dest="donor_lineages", default=None,
                     help="Optional CSV/TSV mapping donor strain IDs to sublineage/clade labels "
                          "(config: seeds.donor_lineages)")
+    sp.add_argument("--donor-metadata", dest="donor_metadata", default=None,
+                    help="Optional donor metadata TSV/CSV carrying `strain` and `date` / `num_date` "
+                         "(config: seeds.donor_metadata)")
+    sp.add_argument("--donor-date-mode", dest="donor_date_mode", default=None,
+                    choices=["off", "window", "sliding"],
+                    help="Donor collection-date filter mode for --mode local_fasta "
+                         "(config: seeds.donor_date_mode)")
+    sp.add_argument("--donor-date-min", dest="donor_date_min", default=None,
+                    help="Earliest donor collection date YYYY-MM-DD (or sliding anchor date; "
+                         "config: seeds.donor_date_min)")
+    sp.add_argument("--donor-date-max", dest="donor_date_max", default=None,
+                    help="Latest donor collection date YYYY-MM-DD (config: seeds.donor_date_max)")
+    sp.add_argument("--donor-window-days", dest="donor_window_days", type=int, default=None,
+                    help="Half-window in days around target reservoir date for --donor-date-mode sliding "
+                         "(config: seeds.donor_window_days; default 21)")
     sp.add_argument("--out-schedule", dest="out_schedule", default=None,
                     help="Optional output schedule CSV for --mode local_fasta")
     sp.add_argument("--reference", dest="reference", default=None,
@@ -3581,6 +3668,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="FASTA header ID for the reconstructed ancestral root sequence")
     sp.add_argument("--max-ambiguous", dest="max_ambiguous", type=float, default=0.05,
                     help="Maximum fraction of non-ACGT bases permitted in kept tips (default: 0.05)")
+    sp.add_argument("--donor-min-date", dest="donor_min_date", default=None,
+                    help="Optional earliest collection date YYYY-MM-DD for emitted donor seed FASTAs "
+                         "(training MSA always retains all tips)")
+    sp.add_argument("--donor-max-date", dest="donor_max_date", default=None,
+                    help="Optional latest collection date YYYY-MM-DD for emitted donor seed FASTAs")
     sp.add_argument("--no-compress", dest="no_compress", action="store_true", default=False,
                     help="Write plain .fasta instead of .fasta.xz for the training MSA")
     sp.add_argument("--force", action="store_true", default=False,
