@@ -32,14 +32,25 @@ if not config:
 # --------------------------------------------------------------------------
 # Config access helpers
 # --------------------------------------------------------------------------
+def _expand_obj(obj):
+    """Recursively expand {dotted.key} strings inside scalars, dicts, and lists."""
+    if isinstance(obj, str):
+        return _expand(obj)
+    if isinstance(obj, dict):
+        return {k: _expand_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_expand_obj(v) for v in obj]
+    return obj
+
+
 def cfg(dotted, default=None):
-    """Look up a dotted config key, with {placeholder} expansion."""
+    """Look up a dotted config key, with recursive {placeholder} expansion."""
     node = config
     for part in dotted.split("."):
         if not isinstance(node, dict) or part not in node:
             return default
         node = node[part]
-    return _expand(node) if isinstance(node, str) else node
+    return _expand_obj(node)
 
 
 def _expand(s, _depth=0):
@@ -527,7 +538,7 @@ def _local_seed_inputs(wildcards):
     if isinstance(_LOCAL_SEED_BY_ROOT, dict):
         for k, v in sorted(_LOCAL_SEED_BY_ROOT.items()):
             if v:
-                ins[f"pool_{k}"] = str(v)
+                ins[f"pool_{k}"] = _expand(str(v))
     if _LOCAL_SEED_IN_SCHED and _LOCAL_SEED_IN_SCHED.lower() not in ("none", "off", "false"):
         ins["input_schedule"] = _LOCAL_SEED_IN_SCHED
     if _LOCAL_SEED_DONOR_LIN and _LOCAL_SEED_DONOR_LIN.lower() not in ("none", "off", "false"):

@@ -1558,6 +1558,10 @@ def _seed_fasta_path(cfg, args=None):
         if found is not None:
             return found, "genetic_painter.seed_fasta"
 
+    seed_mode = str(cfg.get("seeds.mode", default="clustertracker") or "clustertracker").strip().lower()
+    if seed_mode == "local_fasta":
+        return None, "genetic_painter.seed_fasta" if raw is not None else "not configured"
+
     state = _state_name(cfg, args)
     pango = _sanitize_pango(_cfg_or_flag(cfg, "variant.pango", None, "B.1.617.2"))
     stem = f"{state.replace(' ', '_')}_{pango}_seed_sequences.fasta"

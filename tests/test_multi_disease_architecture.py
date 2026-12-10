@@ -1319,3 +1319,23 @@ class TestBipartiteSeedPairingAndSeedVariantSource:
         assert s7["n_unique_donors_used"] == 5
         assert s7["n_reuse_draws"] == 2
         assert s7["n_blackout_fallbacks"] == 0
+
+    def test_snakefile_cfg_expands_nested_dicts_and_lists(self):
+        """Regression test for WildcardError on `{data_dir}` inside nested dicts/lists
+        such as `seeds.source_fasta_by_root_source` when `Snakefile` evaluates `cfg()`.
+        """
+        import yaml
+
+        repo = Path(__file__).resolve().parents[1]
+        raw_cfg = yaml.safe_load((repo / "configs/va_escape.yaml").read_text(encoding="utf-8"))
+        snake_src = (repo / "Snakefile").read_text(encoding="utf-8")
+        # Extract _expand, _expand_obj, and cfg helper block from Snakefile
+        start_idx = snake_src.index("def _expand_obj(")
+        end_idx = snake_src.index("def _ascertainment_base():")
+        ns: dict = {"config": raw_cfg}
+        exec(snake_src[start_idx:end_idx], ns)
+        by_root = ns["cfg"]("seeds.source_fasta_by_root_source")
+        assert isinstance(by_root, dict)
+        for pool_name, pool_path in by_root.items():
+            assert "{" not in pool_path, f"Unexpanded placeholder in {pool_name}: {pool_path}"
+            assert pool_path.startswith("data/h5n1_concat/")
